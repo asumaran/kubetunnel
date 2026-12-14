@@ -23,30 +23,44 @@ kubetunnel cannot either.
 
 | What | Path |
 |---|---|
-| User config (the only file you edit) | `~/.config/kubetunnel/config.yaml` |
+| User config (hand-edited) | `~/.config/kubetunnel/config.yaml` |
+| Extra tunnel files (one per group, written by you or by tools) | `~/.config/kubetunnel/tunnels.d/*.yaml`, each with a `tunnels:` key |
+| Hostname suffixes the daemon may add to `/etc/hosts` (root-owned) | `/etc/kubetunnel/allowed-suffixes` |
 | Certs issued by mkcert | `~/.local/share/kubetunnel/certs/` |
 | Logs (JSON lines) | `~/Library/Logs/kubetunnel/{daemon,access,kubectl}.log` |
 | LaunchDaemon plist | `/Library/LaunchDaemons/dev.kubetunnel.plist` |
 | Control socket | `/var/run/kubetunnel.sock` |
-| `/etc/hosts` block | delimited `# kubetunnel` block, rewritten by `sudo tunnelctl install` |
+| `/etc/hosts` block | delimited `# kubetunnel` block, kept in sync by the daemon on every reload (allowed suffixes only) and by `sudo tunnelctl install` |
 
 Never commit the user's config into this repo. It holds company hostnames and
 cluster names.
 
 ## sudo and agents
 
-Three operations need root: installing binaries, rewriting `/etc/hosts`, and
-(re)starting the LaunchDaemon. An agent session usually has no TTY for the
-password prompt. Do not retry `sudo` in a loop. Hand the user exactly one
-command to run themselves and continue when it returns. In Claude Code the `!`
-prefix runs it in-session so the output lands in the conversation:
+Root is needed for installing binaries, (re)starting the LaunchDaemon, and
+allowing a new hostname suffix once (`sudo tunnelctl allow-suffix .example.com`).
+After a suffix is allowed, `tunnelctl reload` adds and removes `/etc/hosts`
+entries for every hostname under it, and issues its cert, with no sudo and no
+restart of the other tunnels. A hostname outside every allowed suffix still
+needs `sudo tunnelctl install` (which also restarts the daemon).
+
+The allowlist exists because the config and the control socket are writable by
+the user: without it any local process could point any domain at 127.0.0.1.
+Never make the file user-writable, and do not allow a suffix broader than the
+user asked for.
+
+An agent session usually has no TTY for the password prompt. Do not retry
+`sudo` in a loop. Hand the user exactly one command to run themselves and
+continue when it returns; `tunnelctl reload` prints that command when a
+hostname is skipped. In Claude Code the `!` prefix runs it in-session so the
+output lands in the conversation:
 
 ```
-! sudo tunnelctl install
+! sudo tunnelctl allow-suffix .staging.example.com && tunnelctl reload
 ```
 
-Everything else (`cert-install`, `reload`, `status`, `logs`, `restart`) runs
-as the user and you can run it directly.
+Everything else (`reload`, `status`, `logs`, `restart`, `allow-suffix --list`)
+runs as the user and you can run it directly.
 
 ## Prerequisites checklist (run these, do not assume)
 
@@ -143,7 +157,15 @@ grep -o 'local_port: [0-9]*' ~/.config/kubetunnel/config.yaml | sort -t: -k2 -n 
 
 Use the next number. Ports are arbitrary; keep them unique.
 
-### 3. Append the tunnel block
+### 3. Add the tunnel block
+
+Either append it to `tunnels:` in the main config, or, for a tunnel you add on
+the user's behalf, write it to its own file
+`~/.config/kubetunnel/tunnels.d/<group>.yaml` (create the directory if it is
+missing) with a top-level `tunnels:` key. The main config is often a
+hand-commented file kept in a dotfiles repo; `tunnels.d` keeps it untouched and
+makes removal a file delete. Names, hostname+path routes and local ports must
+be unique across all files.
 
 ```yaml
   - name: <short-unique-name>
@@ -163,27 +185,31 @@ Use the next number. Ports are arbitrary; keep them unique.
 Do not add `health_check` unless you know the endpoint exists. A probe against
 a path the app does not serve makes the supervisor restart the tunnel forever.
 
-### 4. Certs first, then reload
+### 4. Reload
 
 ```bash
-tunnelctl cert-install     # issues the mkcert cert for the new hostname
-tunnelctl reload           # hot-reloads config; starts the new tunnel
+tunnelctl reload           # starts the new tunnel, issues its cert, maps the hostname
 tunnelctl status           # expect Running / OK
 ```
 
-Reloading before `cert-install` leaves the proxy without a cert for that SNI
-and the browser shows an error page.
+`reload` prints what it did: `cert + <host>`, `hosts + <host>`, and
+`hosts skipped <host>` with the exact `fix:` command when the hostname's
+suffix is not allowed. `tunnelctl reload --json` gives the same as
+`{hosts:{added,removed,skipped,error},certs:{issued,errors}}`. The mkcert CA
+must have been installed once (`tunnelctl cert-install`, done by the installer).
 
-### 5. `/etc/hosts` (needs sudo, hand it to the user)
+### 5. Only if reload skipped the hostname: allow its suffix (needs sudo)
 
 ```
-! sudo tunnelctl install
+! sudo tunnelctl allow-suffix .staging.example.com && tunnelctl reload
 ```
 
-This rewrites the delimited hosts block from the current config. Until this
-runs, the hostname still resolves through public DNS and the request goes to
-the real load balancer, so any geo-block or IAP wall in front of it still
-applies.
+Until the hostname is in the hosts block it still resolves through public DNS
+and the request goes to the real load balancer, so any geo-block or IAP wall in
+front of it still applies. `tunnelctl allow-suffix --list` shows what is
+allowed. For a one-off hostname you do not want to allow a whole suffix for,
+`sudo tunnelctl install` maps every configured hostname (and restarts the
+daemon); later reloads keep it while it stays in the config.
 
 ### 6. Verify end to end
 
@@ -193,19 +219,21 @@ curl -sS -o /dev/null -w 'http=%{http_code} ip=%{remote_ip}\n' https://<hostname
 ```
 
 `ip=127.0.0.1` proves the request went through the tunnel. A public IP means
-step 5 did not run or the hostname is misspelled in the config. A `503` with
+reload skipped the hostname (step 5) or it is misspelled in the config. A `503` with
 `Retry-After` means the tunnel is still starting; a `404 no tunnel for <host><path>`
 means the path matched no `path_prefix` and there is no catch-all.
 
 ## Recipe: remove a tunnel
 
-Delete its block from the config, then `tunnelctl reload` and
-`sudo tunnelctl install` (so the hosts entry goes away too).
+Delete its block from the config (or its file from `tunnels.d`), then
+`tunnelctl reload`. The reload unloads its cert and removes its hosts entry
+(`hosts - <host>`) when the allowlist is in place; without an allowlist the
+daemon leaves `/etc/hosts` alone and `sudo tunnelctl install` cleans it.
 
 ## Recipe: diagnose a tunnel that is not `Running`
 
 ```bash
-tunnelctl status
+tunnelctl status            # --json adds each tunnel's source file
 tunnelctl logs --tail 200 --filter 'tunnel:<name>'
 tunnelctl debug --name <name>
 ```
@@ -218,10 +246,13 @@ tunnelctl debug --name <name>
 | `executable gke-gcloud-auth-plugin not found` | launchd `PATH` lacks the SDK | add the SDK `bin` dir to `environment.path_additions`, `tunnelctl reload` |
 | `namespaces "<ns>" not found` / `services "<svc>" not found` | the target is gone (ephemeral PR environments expire) | remove the tunnel |
 | `Backoff` with hundreds of restarts | same as above, or no `pods/portforward` permission | `kubectl auth can-i create pods/portforward -n <ns>` |
-| `no certificate available (SNI=...)` | cert missing for that hostname | `tunnelctl cert-install`, then `tunnelctl reload` |
+| `no certificate for "<host>"` in a TLS error, or `cert ! <host>` in the reload output | the daemon could not issue the cert (mkcert missing, CA not installed) | `tunnelctl cert-install` once, then `tunnelctl reload` |
+| `hosts skipped <host>: suffix not in the allowlist` | the suffix was never allowed | run the `fix:` command reload prints (`sudo tunnelctl allow-suffix ...`) |
+| `hosts skipped <host>: no usable allowlist ... (owned by uid ...)` or `(... writable by group or others)` | the allowlist file is not root-owned 0644, so the daemon ignores it | let `sudo tunnelctl allow-suffix <suffix>` rewrite it |
+| `hosts ! <file>: ...` in the reload output | writing the hosts file failed; tunnels and certs still applied | read `tunnelctl logs --filter 'event:hosts_error'` |
 | `daemon unreachable: dial unix /var/run/kubetunnel.sock` | daemon not running | `sudo launchctl kickstart -k system/dev.kubetunnel` (user runs it) |
 | healthy tunnel, app answers `404`/`403` | missing `strip_prefix` or wrong backend | re-read the route object from step 1 |
-| `Running`, but the browser shows the public site's error page | hosts entry missing | `sudo tunnelctl install` |
+| `Running`, but the browser shows the public site's error page | hosts entry missing | `tunnelctl reload` and follow its `fix:` line |
 
 Remember the environment itself may be down: staging clusters often scale to
 zero outside office hours. `kubectl get deploy -n <ns>` with `0/0` replicas is
@@ -236,8 +267,9 @@ git pull
 tunnelctl status
 ```
 
-`update.sh` does not touch `/etc/hosts`. If the update also added or renamed
-hostnames in the config, follow with `sudo tunnelctl install`. Do not use
+`update.sh` does not touch `/etc/hosts` itself, but the restarted daemon syncs
+the hosts block on startup for allowed suffixes. Hostnames outside the
+allowlist still need `sudo tunnelctl install`. Do not use
 `tunnelctl install` to apply a code-only update (see `CLAUDE.md` for why).
 
 ## Day-2 commands
@@ -248,14 +280,20 @@ tunnelctl dashboard                      # TUI
 tunnelctl logs -f                        # live tail
 tunnelctl logs --filter 'status:5xx'     # proxy access log
 tunnelctl restart --name <name>
-tunnelctl reload                         # after any config edit
+tunnelctl reload                         # after any config edit (--json for the result)
+tunnelctl status --json                  # machine-readable status, with each tunnel's source file
+tunnelctl allow-suffix --list            # suffixes the daemon may map on reload
 ```
 
 ## Things not to do
 
 - Do not run `kubectl port-forward` by hand next to the daemon on the same
   local port; the supervisor owns those ports.
-- Do not edit `/etc/hosts` by hand; `tunnelctl install` owns the block.
+- Do not edit `/etc/hosts` by hand; the daemon and `tunnelctl install` own
+  the block.
+- Do not run `tunnelctl shutdown`. It stops every tunnel and launchd does not
+  relaunch the daemon (it exits cleanly); it refuses to run without `--yes`.
+  To apply config changes use `tunnelctl reload`.
 - Do not add `health_check` paths you have not verified.
 - Do not put company hostnames, cluster names or namespaces into this
   repository (README, examples, tests). The repo is public.

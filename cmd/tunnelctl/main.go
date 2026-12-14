@@ -10,6 +10,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/asumaran/kubetunnel/internal/allowlist"
 	"github.com/asumaran/kubetunnel/internal/certs"
 	"github.com/asumaran/kubetunnel/internal/config"
 	"github.com/asumaran/kubetunnel/internal/control"
@@ -46,6 +47,7 @@ func main() {
 	root.AddCommand(installCmd())
 	root.AddCommand(uninstallCmd())
 	root.AddCommand(debugCmd())
+	root.AddCommand(allowSuffixCmd())
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -61,13 +63,17 @@ func defaultConfigPath() string {
 func client() *control.Client { return control.NewClient(socketPath) }
 
 func statusCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonOut bool
+	c := &cobra.Command{
 		Use:   "status",
 		Short: "Show tunnel status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resp, err := client().Status()
 			if err != nil {
 				return fmt.Errorf("daemon unreachable: %w", err)
+			}
+			if jsonOut {
+				return printJSON(resp)
 			}
 			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "NAME\tSTATE\tUPTIME\tRESTARTS\tHEALTH\tHOSTNAME\tLOCAL\tTARGET")
@@ -86,14 +92,23 @@ func statusCmd() *cobra.Command {
 			return w.Flush()
 		},
 	}
+	c.Flags().BoolVar(&jsonOut, "json", false, "print the daemon's status response as JSON (includes each tunnel's source file)")
+	return c
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false) // keep "&&" in fix commands readable
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func logsCmd() *cobra.Command {
 	var (
-		name   string
-		filter string
-		tail   int
-		follow bool
+		name    string
+		filter  string
+		tail    int
+		follow  bool
 		jsonOut bool
 	)
 	c := &cobra.Command{
@@ -177,23 +192,160 @@ func restartCmd() *cobra.Command {
 }
 
 func reloadCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonOut bool
+	c := &cobra.Command{
 		Use:   "reload",
-		Short: "Hot-reload config",
+		Short: "Hot-reload config: tunnels, routes, certificates and the hosts file",
+		Long: `Re-read the config (and tunnels.d) and apply it without restarting
+unchanged tunnels. New hostnames get a certificate, and, when their suffix is in
+the root-owned allowlist (see allow-suffix), an entry in the hosts file.
+Hostnames removed from the config leave the hosts file.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return client().Reload()
+			resp, err := client().Reload()
+			if err != nil {
+				return err
+			}
+			if jsonOut {
+				return printJSON(resp)
+			}
+			printReload(resp)
+			return nil
 		},
+	}
+	c.Flags().BoolVar(&jsonOut, "json", false, "print the daemon's reload response as JSON")
+	return c
+}
+
+func printReload(r *control.ReloadResponse) {
+	fmt.Println("✓ config reloaded")
+	for _, h := range r.Certs.Issued {
+		fmt.Printf("  cert    + %s\n", h)
+	}
+	for _, e := range r.Certs.Errors {
+		fmt.Printf("  cert    ! %s: %s\n", e.Hostname, e.Error)
+	}
+	for _, h := range r.Hosts.Added {
+		fmt.Printf("  hosts   + %s\n", h)
+	}
+	for _, h := range r.Hosts.Removed {
+		fmt.Printf("  hosts   - %s\n", h)
+	}
+	for _, s := range r.Hosts.Skipped {
+		fmt.Printf("  hosts   skipped %s: %s\n", s.Hostname, s.Reason)
+		if s.Fix != "" {
+			fmt.Printf("          fix: %s\n", s.Fix)
+		}
+	}
+	if r.Hosts.Error != "" {
+		fmt.Printf("  hosts   ! %s: %s\n", r.Hosts.File, r.Hosts.Error)
 	}
 }
 
 func shutdownCmd() *cobra.Command {
-	return &cobra.Command{
+	var yes bool
+	c := &cobra.Command{
 		Use:   "shutdown",
-		Short: "Shutdown the daemon (launchd will relaunch it)",
+		Short: "Stop the daemon and every tunnel; launchd does not relaunch it",
+		Long: `Stop the daemon and every tunnel. The daemon exits cleanly, so launchd
+does NOT relaunch it: start it again with
+  sudo launchctl kickstart system/dev.kubetunnel
+To apply config changes use "tunnelctl reload" instead.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !yes {
+				return fmt.Errorf("refusing to shut down without --yes: this stops every tunnel and launchd does not relaunch the daemon (use `tunnelctl reload` to apply config changes)")
+			}
 			return client().Shutdown()
 		},
 	}
+	c.Flags().BoolVar(&yes, "yes", false, "confirm stopping the daemon")
+	return c
+}
+
+func allowSuffixCmd() *cobra.Command {
+	var (
+		file   string
+		list   bool
+		remove bool
+	)
+	c := &cobra.Command{
+		Use:   "allow-suffix [.suffix]",
+		Short: "Let the daemon add hostnames under a suffix to the hosts file on reload (requires sudo)",
+		Long: `Manage the root-owned allowlist of hostname suffixes. The daemon adds a
+config hostname to the hosts file on reload only when it ends with one of
+these suffixes (".example.com" allows "a.example.com", not "example.com").
+Nothing restarts: the daemon re-reads the file on every reload.
+
+  sudo tunnelctl allow-suffix .example.com
+  sudo tunnelctl allow-suffix --remove .example.com
+  tunnelctl allow-suffix --list`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if list {
+				l := allowlist.Load(file)
+				if !l.Valid {
+					fmt.Printf("%s: ignored by the daemon (%s)\n", file, l.Reason)
+					return nil
+				}
+				for _, s := range l.Suffixes {
+					fmt.Println(s)
+				}
+				return nil
+			}
+			if len(args) != 1 {
+				return fmt.Errorf("give a suffix, e.g. tunnelctl allow-suffix .example.com (or --list)")
+			}
+			suffix, err := allowlist.NormalizeSuffix(args[0])
+			if err != nil {
+				return err
+			}
+			if file == allowlist.DefaultPath && os.Geteuid() != 0 {
+				verb := "allow-suffix"
+				if remove {
+					verb += " --remove"
+				}
+				return fmt.Errorf("must run as root: sudo tunnelctl %s %s", verb, suffix)
+			}
+			current, err := allowlist.ReadForEdit(file)
+			if err != nil {
+				return err
+			}
+			next := make([]string, 0, len(current)+1)
+			found := false
+			for _, s := range current {
+				if s == suffix {
+					found = true
+					if remove {
+						continue
+					}
+				}
+				next = append(next, s)
+			}
+			switch {
+			case remove && !found:
+				fmt.Printf("%s was not in %s\n", suffix, file)
+				return nil
+			case !remove && found:
+				fmt.Printf("%s is already allowed in %s\n", suffix, file)
+				return nil
+			case !remove:
+				next = append(next, suffix)
+			}
+			if err := allowlist.Write(file, next); err != nil {
+				return fmt.Errorf("write %s: %w", file, err)
+			}
+			if remove {
+				fmt.Printf("✓ removed %s from %s\n", suffix, file)
+			} else {
+				fmt.Printf("✓ allowed %s in %s\n", suffix, file)
+			}
+			fmt.Println("  apply it with: tunnelctl reload")
+			return nil
+		},
+	}
+	c.Flags().StringVar(&file, "file", allowlist.DefaultPath, "allowlist file (must match the daemon's --allow-file)")
+	c.Flags().BoolVar(&list, "list", false, "print the allowed suffixes (no root needed)")
+	c.Flags().BoolVar(&remove, "remove", false, "remove the suffix instead of adding it")
+	return c
 }
 
 func resumeCmd() *cobra.Command {

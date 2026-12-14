@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/asumaran/kubetunnel/internal/dnsname"
 )
 
 const (
@@ -24,6 +26,11 @@ const (
 func Install(path string, hostnames []string) error {
 	if path == "" {
 		path = DefaultPath
+	}
+	for _, h := range hostnames {
+		if err := dnsname.Validate(h); err != nil {
+			return err
+		}
 	}
 	existing, err := os.ReadFile(path)
 	if err != nil {
@@ -70,6 +77,96 @@ func Contains(path string) (bool, error) {
 		return false, err
 	}
 	return hasBlock(data), nil
+}
+
+// Block returns the hostnames currently mapped inside the managed block, in
+// file order. A file without the block yields no hostnames.
+func Block(path string) ([]string, error) {
+	if path == "" {
+		path = DefaultPath
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read hosts: %w", err)
+	}
+	var out []string
+	seen := map[string]bool{}
+	inBlock := false
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		switch {
+		case line == BeginMarker:
+			inBlock = true
+			continue
+		case line == EndMarker:
+			inBlock = false
+			continue
+		}
+		if !inBlock || line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		for _, h := range fields[1:] {
+			if strings.HasPrefix(h, "#") {
+				break
+			}
+			h = dnsname.Normalize(h)
+			if !seen[h] {
+				seen[h] = true
+				out = append(out, h)
+			}
+		}
+	}
+	return out, nil
+}
+
+// Plan is the managed block the daemon should write and how it differs from
+// the current one.
+type Plan struct {
+	Block   []string // hostnames for the new block, in config order
+	Added   []string // in Block, not in the current block
+	Removed []string // in the current block, not in Block
+	Skipped []string // in the config, not allowed and not already present
+}
+
+// Desired computes the managed block for a reload: every config hostname the
+// allowlist permits, plus those already in the block that are still in the
+// config (a `sudo tunnelctl install` approved them). Hostnames no longer in
+// the config are dropped. A hostname outside the allowlist is never added.
+func Desired(configHosts, current []string, allowed func(string) bool) Plan {
+	inCurrent := map[string]bool{}
+	for _, h := range current {
+		inCurrent[dnsname.Normalize(h)] = true
+	}
+	var p Plan
+	inBlock := map[string]bool{}
+	for _, h := range configHosts {
+		h = dnsname.Normalize(h)
+		if inBlock[h] {
+			continue
+		}
+		switch {
+		case inCurrent[h]:
+			p.Block = append(p.Block, h)
+			inBlock[h] = true
+		case allowed(h):
+			p.Block = append(p.Block, h)
+			p.Added = append(p.Added, h)
+			inBlock[h] = true
+		default:
+			p.Skipped = append(p.Skipped, h)
+		}
+	}
+	for _, h := range current {
+		h = dnsname.Normalize(h)
+		if !inBlock[h] {
+			p.Removed = append(p.Removed, h)
+			inBlock[h] = true // report each once
+		}
+	}
+	return p
 }
 
 func buildBlock(hostnames []string) []byte {

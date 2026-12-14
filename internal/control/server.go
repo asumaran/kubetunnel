@@ -23,7 +23,11 @@ type DaemonAPI interface {
 	Config() *config.Config
 	Supervisor() *supervisor.Supervisor
 	Logger() *logging.Logger
-	Reload() error
+	// Reload re-reads the config and brings tunnels, routes, certificates
+	// and the hosts file in line with it.
+	Reload() (ReloadResponse, error)
+	// Info returns the daemon's effective paths and allowlist state.
+	Info() InfoResponse
 	Shutdown()
 	// NotifyTest posts a test desktop notification to the console user.
 	NotifyTest() error
@@ -63,6 +67,7 @@ func (s *Server) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/reload", s.handleReload)
+	mux.HandleFunc("/info", s.handleInfo)
 	mux.HandleFunc("/restart", s.handleRestart)
 	mux.HandleFunc("/stop", s.handleStop)
 	mux.HandleFunc("/shutdown", s.handleShutdown)
@@ -111,11 +116,16 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 405, "method not allowed")
 		return
 	}
-	if err := s.api.Reload(); err != nil {
+	resp, err := s.api.Reload()
+	if err != nil {
 		writeError(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]string{"status": "reloaded"})
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.api.Info())
 }
 
 func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {

@@ -76,14 +76,41 @@ func (c *Client) Status() (*StatusResponse, error) {
 	return &out, nil
 }
 
-func (c *Client) Reload() error {
-	req, _ := http.NewRequest("POST", c.url("/reload", nil), nil)
+// reloadTimeout covers issuing certificates with mkcert for several new
+// hostnames in one reload.
+const reloadTimeout = 60 * time.Second
+
+// Reload asks the daemon to re-read its config and returns what changed.
+func (c *Client) Reload() (*ReloadResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), reloadTimeout)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", c.url("/reload", nil), nil)
+	slow := &Client{socket: c.socket, http: &http.Client{Transport: c.http.Transport, Timeout: reloadTimeout}}
+	resp, err := slow.do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var out ReloadResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Info returns the daemon's effective paths and allowlist state.
+func (c *Client) Info() (*InfoResponse, error) {
+	req, _ := http.NewRequest("GET", c.url("/info", nil), nil)
 	resp, err := c.do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	resp.Body.Close()
-	return nil
+	defer resp.Body.Close()
+	var out InfoResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 func (c *Client) Restart(name string) error {

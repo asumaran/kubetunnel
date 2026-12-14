@@ -117,6 +117,40 @@ func TestSupervisorReloadAddsAndRemoves(t *testing.T) {
 	}
 }
 
+func TestSupervisorReloadRefreshesSourceWithoutRestart(t *testing.T) {
+	logger := newTestLogger(t)
+	s := New(logger, fakeExecer{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := testConfig("foo")
+	cfg.Tunnels[0].Source = "/cfg/config.yaml"
+	_ = s.Start(ctx, cfg)
+	defer s.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := s.StatusFor("foo"); st.State == StateRunning {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	before, _ := s.StatusFor("foo")
+	if before.Source != "/cfg/config.yaml" || before.State != StateRunning {
+		t.Fatalf("before = %+v", before)
+	}
+
+	moved := testConfig("foo")
+	moved.Tunnels[0].Source = "/cfg/tunnels.d/foo.yaml"
+	s.Reload(moved)
+	after, _ := s.StatusFor("foo")
+	if after.Source != "/cfg/tunnels.d/foo.yaml" {
+		t.Fatalf("source not refreshed: %q", after.Source)
+	}
+	if after.PID != before.PID || !after.StartedAt.Equal(before.StartedAt) {
+		t.Fatalf("tunnel restarted on a source-only change: before %+v after %+v", before, after)
+	}
+}
+
 func TestSupervisorManualRestart(t *testing.T) {
 	logger := newTestLogger(t)
 	s := New(logger, fakeExecer{})

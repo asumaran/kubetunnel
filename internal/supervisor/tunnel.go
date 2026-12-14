@@ -36,6 +36,9 @@ type tunnelRunner struct {
 	lastError  string
 	healthOK   bool
 	lastHealth time.Time
+	// source mirrors cfg.Source but can change without a restart; it lives
+	// outside cfg because Run copies cfg without holding mu.
+	source string
 	// Restart history (unix seconds) used for loop protection.
 	recentRestarts []int64
 
@@ -112,6 +115,7 @@ func newTunnelRunner(cfg config.Tunnel, logger *logging.Logger, execer Execer) *
 	}
 	return &tunnelRunner{
 		cfg:       cfg,
+		source:    cfg.Source,
 		logger:    logger,
 		execer:    execer,
 		state:     StateStopped,
@@ -557,11 +561,20 @@ func (t *tunnelRunner) Status() Status {
 		LastError:   t.lastError,
 		HealthOK:    t.healthOK,
 		LastHealth:  t.lastHealth,
+		Source:      t.source,
 	}
 	if !t.startedAt.IsZero() && t.state == StateRunning {
 		s.Uptime = time.Since(t.startedAt).Round(time.Second).String()
 	}
 	return s
+}
+
+// setSource records the config file the tunnel now comes from; a tunnel can
+// move between files without changing, so it is not restarted for it.
+func (t *tunnelRunner) setSource(src string) {
+	t.mu.Lock()
+	t.source = src
+	t.mu.Unlock()
 }
 
 func (t *tunnelRunner) Restart() {

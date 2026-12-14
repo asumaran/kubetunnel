@@ -29,3 +29,66 @@ type Event struct {
 type Error struct {
 	Error string `json:"error"`
 }
+
+// ReloadResponse is what POST /reload returns: what the reload did to the
+// hosts file and the certificates.
+type ReloadResponse struct {
+	Status string      `json:"status"`
+	Hosts  HostsResult `json:"hosts"`
+	Certs  CertsResult `json:"certs"`
+}
+
+// HostsResult describes the reload's effect on the daemon's hosts file.
+type HostsResult struct {
+	// File is the hosts file the daemon manages (--hosts-file).
+	File string `json:"file"`
+	// Managed is false when the allowlist is missing or ignored: the daemon
+	// then leaves the hosts file alone, as before the allowlist existed.
+	Managed bool          `json:"managed"`
+	Added   []string      `json:"added"`
+	Removed []string      `json:"removed"`
+	Skipped []SkippedHost `json:"skipped"`
+	// Error is set when writing the hosts file failed; the rest of the
+	// reload still applied.
+	Error string `json:"error,omitempty"`
+}
+
+// SkippedHost is a config hostname the daemon did not map, with why and the
+// exact command that fixes it.
+type SkippedHost struct {
+	Hostname string `json:"hostname"`
+	Reason   string `json:"reason"`
+	Fix      string `json:"fix,omitempty"`
+}
+
+// CertsResult lists the certificates issued and the failures.
+type CertsResult struct {
+	Issued []string    `json:"issued"`
+	Errors []CertError `json:"errors"`
+}
+
+// CertError is a hostname whose certificate could not be issued or loaded.
+type CertError struct {
+	Hostname string `json:"hostname"`
+	Error    string `json:"error"`
+}
+
+// InfoResponse is what GET /info returns: the daemon's effective paths and
+// allowlist, so clients never assume them.
+type InfoResponse struct {
+	ConfigPath string        `json:"config_path"`
+	TunnelsDir string        `json:"tunnels_dir"`
+	HostsFile  string        `json:"hosts_file"`
+	AllowFile  string        `json:"allow_file"`
+	Allowlist  AllowlistInfo `json:"allowlist"`
+	ListenAddr string        `json:"listen_addr"`
+	Socket     string        `json:"socket"`
+}
+
+// AllowlistInfo is the state of the suffix allowlist as last loaded.
+type AllowlistInfo struct {
+	Valid    bool     `json:"valid"`
+	Suffixes []string `json:"suffixes"`
+	Reason   string   `json:"reason,omitempty"`
+	Invalid  []string `json:"invalid,omitempty"`
+}

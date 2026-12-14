@@ -115,10 +115,14 @@ func TestValidateTargetWithoutSlash(t *testing.T) {
 }
 
 func TestValidateNoTunnels(t *testing.T) {
+	// Zero tunnels is valid: closing the last tunnel must still reload.
 	p := writeTempConfig(t, "tunnels: []")
-	_, err := Load(p)
-	if err == nil || !strings.Contains(err.Error(), "no tunnels") {
-		t.Fatalf("expected no tunnels error, got: %v", err)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatalf("expected zero tunnels to load, got: %v", err)
+	}
+	if len(cfg.Tunnels) != 0 {
+		t.Fatalf("got %d tunnels", len(cfg.Tunnels))
 	}
 }
 
@@ -211,5 +215,136 @@ func TestValidatePathPrefixMustStartWithSlash(t *testing.T) {
 	_, err := Load(p)
 	if err == nil || !strings.Contains(err.Error(), "path_prefix must start with") {
 		t.Fatalf("expected path_prefix format error, got: %v", err)
+	}
+}
+
+const tunnelA = `
+tunnels:
+  - name: a
+    hostname: a.example.test
+    kube_context: ctx
+    namespace: ns
+    target: svc/a
+    local_port: 9101
+`
+
+func writeTunnelsD(t *testing.T, cfgPath, name, body string) string {
+	t.Helper()
+	dir := filepath.Join(filepath.Dir(cfgPath), TunnelsDirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestTunnelsDirMerge(t *testing.T) {
+	p := writeTempConfig(t, validYAML)
+	b := writeTunnelsD(t, p, "b.yaml", strings.NewReplacer("- name: a", "- name: b", "a.example.test", "b.example.test", "9101", "9102").Replace(tunnelA))
+	a := writeTunnelsD(t, p, "a.yaml", tunnelA)
+	writeTunnelsD(t, p, "ignored.txt", "not yaml at all: [")
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names, sources []string
+	for _, tn := range cfg.Tunnels {
+		names = append(names, tn.Name)
+		sources = append(sources, tn.Source)
+	}
+	if strings.Join(names, ",") != "api,web,a,b" {
+		t.Fatalf("names = %v (alphabetical file order after the main config)", names)
+	}
+	if sources[0] != p || sources[1] != p || sources[2] != a || sources[3] != b {
+		t.Fatalf("sources = %v", sources)
+	}
+	if cfg.TunnelsDir() != filepath.Join(filepath.Dir(p), "tunnels.d") {
+		t.Fatalf("TunnelsDir = %s", cfg.TunnelsDir())
+	}
+}
+
+func TestTunnelsDirOnlyConfig(t *testing.T) {
+	// The main config may hold no tunnels when tunnels.d provides them.
+	p := writeTempConfig(t, "tls:\n  listen_addr: 127.0.0.1:18443\n")
+	writeTunnelsD(t, p, "a.yaml", tunnelA)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tunnels) != 1 || cfg.Tunnels[0].Name != "a" {
+		t.Fatalf("tunnels = %+v", cfg.Tunnels)
+	}
+}
+
+func TestTunnelsDirDuplicates(t *testing.T) {
+	cases := []struct {
+		name, body, want string
+	}{
+		{"duplicate name across files", tunnelA, "duplicate tunnel name"},
+		{"duplicate hostname across files", strings.ReplaceAll(strings.ReplaceAll(tunnelA, "- name: a", "- name: z"), "9101", "9109"), "duplicate hostname"},
+		{"duplicate port across files", strings.ReplaceAll(strings.ReplaceAll(tunnelA, "- name: a", "- name: z"), "a.example.test", "z.example.test"), "already used"},
+		{"unknown key", "tls:\n  listen_addr: 0.0.0.0:443\n", "parse"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := writeTempConfig(t, "tunnels: []")
+			writeTunnelsD(t, p, "1.yaml", tunnelA)
+			second := writeTunnelsD(t, p, "2.yaml", c.body)
+			_, err := Load(p)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("expected %q error, got: %v", c.want, err)
+			}
+			if c.want != "parse" && !strings.Contains(err.Error(), second) {
+				t.Fatalf("error should name the file %s: %v", second, err)
+			}
+		})
+	}
+}
+
+func TestTunnelsDirFollowsGivenPathNotSymlinkTarget(t *testing.T) {
+	real := writeTempConfig(t, "tunnels: []")
+	linkDir := t.TempDir()
+	link := filepath.Join(linkDir, "config.yaml")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	writeTunnelsD(t, link, "a.yaml", tunnelA)
+	cfg, err := Load(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tunnels) != 1 {
+		t.Fatalf("tunnels.d next to the symlink was not read: %+v", cfg.Tunnels)
+	}
+}
+
+func TestHostnameNormalizedAndValidated(t *testing.T) {
+	p := writeTempConfig(t, strings.Replace(tunnelA, "a.example.test", "A.Example.TEST.", 1))
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tunnels[0].Hostname != "a.example.test" {
+		t.Fatalf("hostname = %q", cfg.Tunnels[0].Hostname)
+	}
+	for _, bad := range []string{`"a b.example.test"`, `"a.example.test/x"`, `"-a.example.test"`, `"a..example.test"`, `"a_b.example.test"`} {
+		p := writeTempConfig(t, strings.Replace(tunnelA, "a.example.test", bad, 1))
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "invalid hostname") {
+			t.Errorf("hostname %s: expected invalid hostname error, got %v", bad, err)
+		}
+	}
+}
+
+func TestPathPrefixSlashIsCatchAll(t *testing.T) {
+	p := writeTempConfig(t, strings.Replace(tunnelA, "local_port: 9101", "local_port: 9101\n    path_prefix: /", 1))
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Tunnels[0].PathPrefix != "" {
+		t.Fatalf("path_prefix = %q, want empty (catch-all)", cfg.Tunnels[0].PathPrefix)
 	}
 }

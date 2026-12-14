@@ -18,8 +18,8 @@ import (
 func TestDashboardFrame(t *testing.T) {
 	m := newModel(control.NewClient("/dev/null"))
 	m.tunnels = []supervisor.Status{
-		{Name: "cms-shield", State: supervisor.StateRunning, Uptime: "1h2m", Restarts: 1, HealthOK: true, Hostname: "cms-shield-api.sta.k8s.masmovil.com", Namespace: "digital-sta", Target: "svc/cms-shield-api", RemotePort: 80},
-		{Name: "prometheus-digital", State: supervisor.StateFailing, Restarts: 7, HealthOK: false, Hostname: "digital--prometheus.sta.k8s.masmovil.com", Namespace: "digital-sta", Target: "svc/prometheus-operated", RemotePort: 9090},
+		{Name: "cms-shield", State: supervisor.StateRunning, Uptime: "1h2m", Restarts: 1, HealthOK: true, Hostname: "cms-shield-api.staging.example.com", Namespace: "digital-sta", Target: "svc/cms-shield-api", RemotePort: 80},
+		{Name: "prometheus-digital", State: supervisor.StateFailing, Restarts: 7, HealthOK: false, Hostname: "prometheus.staging.example.com", Namespace: "digital-sta", Target: "svc/prometheus-operated", RemotePort: 9090},
 	}
 	m.tbl.SetRows(rows(m.tunnels))
 	m.width, m.height = 110, 24

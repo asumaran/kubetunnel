@@ -90,6 +90,8 @@ func (s *Supervisor) Reload(cfg *config.Config) {
 			s.stopTunnelLocked(name)
 		} else if !tunnelEqual(runner.cfg, newT) {
 			s.stopTunnelLocked(name)
+		} else {
+			runner.setSource(newT.Source)
 		}
 	}
 	// Start new or changed tunnels.

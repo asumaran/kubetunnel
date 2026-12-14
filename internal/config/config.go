@@ -1,14 +1,24 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/asumaran/kubetunnel/internal/dnsname"
 	"gopkg.in/yaml.v3"
 )
+
+// TunnelsDirName is the directory, next to the main config, whose *.yaml
+// files add tunnels. Tools (e.g. a future `tunnelctl open`) write there so the
+// hand-edited main config is never rewritten by a program.
+const TunnelsDirName = "tunnels.d"
 
 type Config struct {
 	TLS           TLSConfig           `yaml:"tls"`
@@ -18,6 +28,14 @@ type Config struct {
 	Environment   EnvironmentConfig   `yaml:"environment"`
 	Notifications NotificationsConfig `yaml:"notifications"`
 	Tunnels       []Tunnel            `yaml:"tunnels"`
+
+	// path is the main config file as loaded (expanded, symlinks kept).
+	path string
+}
+
+// tunnelsFile is the only shape a tunnels.d file may have.
+type tunnelsFile struct {
+	Tunnels []Tunnel `yaml:"tunnels"`
 }
 
 // NotificationsConfig tunes the desktop notifications the daemon posts.
@@ -79,6 +97,9 @@ type Tunnel struct {
 	PathPrefix  string            `yaml:"path_prefix,omitempty"`
 	HealthCheck *HealthCheck      `yaml:"health_check,omitempty"`
 	Headers     map[string]string `yaml:"headers,omitempty"`
+	// Source is the file the tunnel was read from: the main config or a file
+	// in tunnels.d. Set by Load, never read from YAML.
+	Source string `yaml:"-"`
 }
 
 type HealthCheck struct {
@@ -101,6 +122,15 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	cfg.path = expanded
+	for i := range cfg.Tunnels {
+		cfg.Tunnels[i].Source = expanded
+	}
+	extra, err := loadTunnelsDir(filepath.Join(filepath.Dir(expanded), TunnelsDirName))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Tunnels = append(cfg.Tunnels, extra...)
 	if err := cfg.applyDefaults(); err != nil {
 		return nil, err
 	}
@@ -108,6 +138,45 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// loadTunnelsDir reads every *.yaml file in dir, in alphabetical order. A
+// missing dir adds nothing. Each file may only hold a `tunnels:` key.
+func loadTunnelsDir(dir string) ([]Tunnel, error) {
+	matches, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", dir, err)
+	}
+	sort.Strings(matches)
+	var out []Tunnel
+	for _, f := range matches {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", f, err)
+		}
+		var tf tunnelsFile
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		if err := dec.Decode(&tf); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse %s: %w", f, err)
+		}
+		for _, t := range tf.Tunnels {
+			t.Source = f
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// Path returns the main config file as loaded.
+func (c *Config) Path() string { return c.path }
+
+// TunnelsDir returns the tunnels.d directory next to the main config.
+func (c *Config) TunnelsDir() string {
+	if c.path == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.path), TunnelsDirName)
 }
 
 func (c *Config) applyDefaults() error {
@@ -150,7 +219,10 @@ func (c *Config) applyDefaults() error {
 		if t.RemotePort == 0 {
 			t.RemotePort = 80
 		}
-		if t.PathPrefix != "" && t.PathPrefix != "/" {
+		t.Hostname = dnsname.Normalize(strings.TrimSpace(t.Hostname))
+		// "/" is the catch-all: trimming leaves it empty, which the proxy
+		// treats as "every path" (a literal "/" would match only "/").
+		if t.PathPrefix != "" {
 			t.PathPrefix = strings.TrimRight(t.PathPrefix, "/")
 		}
 		if t.HealthCheck != nil {
@@ -168,17 +240,19 @@ func (c *Config) applyDefaults() error {
 	return nil
 }
 
+// Validate checks the full tunnel set (main config plus tunnels.d). Zero
+// tunnels is valid: closing the last tunnel must still reload.
 func (c *Config) Validate() error {
-	if len(c.Tunnels) == 0 {
-		return fmt.Errorf("no tunnels defined")
-	}
 	names := map[string]bool{}
 	routes := map[string]string{} // hostname + path_prefix -> tunnel name
 	localPorts := map[int]string{}
 	for i, t := range c.Tunnels {
 		prefix := fmt.Sprintf("tunnels[%d] (%q)", i, t.Name)
+		if t.Source != "" && t.Source != c.path {
+			prefix += " in " + t.Source
+		}
 		if t.Name == "" {
-			return fmt.Errorf("tunnels[%d]: name required", i)
+			return fmt.Errorf("%s: name required", prefix)
 		}
 		if names[t.Name] {
 			return fmt.Errorf("%s: duplicate tunnel name", prefix)
@@ -187,6 +261,9 @@ func (c *Config) Validate() error {
 
 		if t.Hostname == "" {
 			return fmt.Errorf("%s: hostname required", prefix)
+		}
+		if err := dnsname.Validate(t.Hostname); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
 		}
 		if t.PathPrefix != "" && !strings.HasPrefix(t.PathPrefix, "/") {
 			return fmt.Errorf("%s: path_prefix must start with \"/\"", prefix)

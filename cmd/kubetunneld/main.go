@@ -11,9 +11,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/asumaran/kubetunnel/internal/allowlist"
 	"github.com/asumaran/kubetunnel/internal/certs"
 	"github.com/asumaran/kubetunnel/internal/config"
 	"github.com/asumaran/kubetunnel/internal/control"
+	"github.com/asumaran/kubetunnel/internal/hostsfile"
 	"github.com/asumaran/kubetunnel/internal/logging"
 	"github.com/asumaran/kubetunnel/internal/notify"
 	"github.com/asumaran/kubetunnel/internal/proxy"
@@ -23,33 +25,27 @@ import (
 type daemon struct {
 	mu         sync.RWMutex
 	configPath string
+	hostsFile  string
+	allowFile  string
 	cfg        *config.Config
+	allow      *allowlist.List
 	logger     *logging.Logger
 	sup        *supervisor.Supervisor
 	prx        *proxy.Server
 	ctrl       *control.Server
+	loader     *certs.Loader
 	shutdown   context.CancelFunc
+
+	// reloadMu serializes Reload: /reload and SIGHUP can arrive together.
+	reloadMu sync.Mutex
+	// issueCert and flushDNS are swapped in tests.
+	issueCert func(certDir, hostname string) (string, string, error)
+	flushDNS  func()
 }
 
-func (d *daemon) Config() *config.Config         { d.mu.RLock(); defer d.mu.RUnlock(); return d.cfg }
+func (d *daemon) Config() *config.Config             { d.mu.RLock(); defer d.mu.RUnlock(); return d.cfg }
 func (d *daemon) Supervisor() *supervisor.Supervisor { return d.sup }
 func (d *daemon) Logger() *logging.Logger            { return d.logger }
-
-func (d *daemon) Reload() error {
-	cfg, err := config.Load(d.configPath)
-	if err != nil {
-		return err
-	}
-	d.mu.Lock()
-	d.cfg = cfg
-	d.mu.Unlock()
-	d.sup.Reload(cfg)
-	if err := d.prx.Update(cfg.Tunnels); err != nil {
-		return err
-	}
-	d.logger.Daemon("info", "", "reload", "config reloaded", nil)
-	return nil
-}
 
 func (d *daemon) Notify(n notify.Notification) error {
 	err := notify.Send(n)
@@ -100,6 +96,8 @@ func (d *daemon) Shutdown() {
 func main() {
 	var (
 		configPath = flag.String("config", "", "path to config.yaml (required)")
+		hostsFile  = flag.String("hosts-file", hostsfile.DefaultPath, "hosts file whose kubetunnel block the daemon keeps in sync on reload")
+		allowFile  = flag.String("allow-file", allowlist.DefaultPath, "root-owned list of hostname suffixes the daemon may add to the hosts file")
 	)
 	flag.Parse()
 	if *configPath == "" {
@@ -123,40 +121,45 @@ func main() {
 		log.Fatalf("logger: %v", err)
 	}
 	logger.Daemon("info", "", "startup", "kubetunneld starting",
-		map[string]any{"config": *configPath, "tunnels": len(cfg.Tunnels)})
+		map[string]any{"config": *configPath, "tunnels": len(cfg.Tunnels),
+			"hosts_file": *hostsFile, "allow_file": *allowFile})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &daemon{
+		configPath: *configPath,
+		hostsFile:  *hostsFile,
+		allowFile:  *allowFile,
+		cfg:        cfg,
+		logger:     logger,
+		loader:     certs.NewLoader(),
+		shutdown:   cancel,
+		issueCert:  certs.EnsureCert,
+		flushDNS:   flushDNSCache,
+	}
 
 	// Certs: load or generate one per distinct hostname (tunnels that share a
 	// hostname via path_prefix share its certificate).
-	loader := certs.NewLoader()
-	for _, hostname := range cfg.HostnameList() {
-		certPath, keyPath, err := certs.EnsureCert(cfg.TLS.CertDir, hostname)
-		if err != nil {
-			logger.Daemon("error", hostname, "cert_error", err.Error(), nil)
-			continue
-		}
-		if err := loader.Add(hostname, certPath, keyPath); err != nil {
-			logger.Daemon("error", hostname, "cert_load_error", err.Error(), nil)
-		}
-	}
+	d.syncCerts(cfg)
 
 	// Supervisor.
-	sup := supervisor.New(logger, supervisor.KubectlExecer{Env: cfg.Environment})
+	d.sup = supervisor.New(logger, supervisor.KubectlExecer{Env: cfg.Environment})
+	sup := d.sup
 
 	// Proxy.
-	prx := proxy.New(cfg.TLS.ListenAddr, logger, sup, loader)
+	d.prx = proxy.New(cfg.TLS.ListenAddr, logger, sup, d.loader)
+	prx := d.prx
 	if err := prx.Update(cfg.Tunnels); err != nil {
 		log.Fatalf("proxy update: %v", err)
 	}
 
-	// Daemon wrapper.
-	ctx, cancel := context.WithCancel(context.Background())
-	d := &daemon{
-		configPath: *configPath,
-		cfg:        cfg,
-		logger:     logger,
-		sup:        sup,
-		prx:        prx,
-		shutdown:   cancel,
+	// Hosts file: a write failure is logged, never fatal.
+	if hr := d.syncHosts(cfg); len(hr.Skipped) > 0 {
+		names := make([]string, 0, len(hr.Skipped))
+		for _, s := range hr.Skipped {
+			names = append(names, s.Hostname)
+		}
+		logger.Daemon("warn", "", "hosts_skipped", "hostnames not in the hosts file and not allowed",
+			map[string]any{"hostnames": names, "allowlist": hr.Managed})
 	}
 
 	sup.SetNotifier(d.notice)
@@ -191,7 +194,7 @@ func main() {
 		for sig := range sigCh {
 			switch sig {
 			case syscall.SIGHUP:
-				if err := d.Reload(); err != nil {
+				if _, err := d.Reload(); err != nil {
 					logger.Daemon("error", "", "reload_failed", err.Error(), nil)
 				}
 			case syscall.SIGINT, syscall.SIGTERM:

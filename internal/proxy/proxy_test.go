@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -328,5 +331,46 @@ func TestProxyPathPrefixReadinessIsPerTunnel(t *testing.T) {
 	srv.ServeHTTP(rr, req)
 	if rr.Code != 200 {
 		t.Errorf("expected 200 for ready stores tunnel, got %d", rr.Code)
+	}
+}
+
+// A tunnel configured with path_prefix "/" is the catch-all for its hostname:
+// config normalizes it to an empty prefix, which the proxy matches for every
+// path (a literal "/" would only match the path "/").
+func TestProxyPathPrefixSlashIsCatchAll(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("root " + r.URL.Path))
+	}))
+	defer upstream.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	body := fmt.Sprintf(`tunnels:
+  - name: root
+    hostname: a.example.test
+    kube_context: ctx
+    namespace: ns
+    target: svc/root
+    local_port: %d
+    path_prefix: /
+`, portOf(t, upstream.URL))
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New("127.0.0.1:0", newTestLogger(t), readyAll{}, nil)
+	if err := srv.Update(cfg.Tunnels); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/", "/catalog/api", "/x"} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Host = "a.example.test"
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != 200 || rr.Body.String() != "root "+path {
+			t.Errorf("%s: got %d %q", path, rr.Code, rr.Body.String())
+		}
 	}
 }

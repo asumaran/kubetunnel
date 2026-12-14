@@ -56,6 +56,9 @@ type Status struct {
 	LastError   string    `json:"last_error,omitempty"`
 	HealthOK    bool      `json:"health_ok"`
 	LastHealth  time.Time `json:"last_health,omitempty"`
+	// Source is the config file the tunnel comes from (main config or a
+	// tunnels.d file).
+	Source string `json:"source,omitempty"`
 }
 
 // InternalTarget is the in-cluster destination the tunnel forwards to, e.g.

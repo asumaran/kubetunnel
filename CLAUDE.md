@@ -29,14 +29,17 @@ restart branch from the presence of the LaunchDaemon plist (not
 
 ### Scenario B — config change that adds or renames a tunnel hostname.
 
-`update.sh` does NOT rewrite `/etc/hosts`. After it, also run:
+With the hostname's suffix in the allowlist (`tunnelctl allow-suffix --list`),
+this needs nothing beyond `tunnelctl reload`: the daemon issues the cert and
+updates the `/etc/hosts` block on reload, and again on startup after
+`update.sh`. Only a hostname outside every allowed suffix still needs
 
 ```
 sudo tunnelctl install
 ```
 
-This rewrites the `/etc/hosts` block from the current config and issues the cert
-for the new hostname.
+or, better, a one-time `sudo tunnelctl allow-suffix <.suffix>` followed by
+`tunnelctl reload`.
 
 ## Making it fully automatable (one-time per machine)
 
@@ -81,8 +84,8 @@ and if the CURRENTLY INSTALLED `tunnelctl` predates the bootstrap-retry fix
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.kubetunnel.plist
 ```
 
-`tunnelctl install` is only for first install or hostname changes (Scenario B), and
-only after the installed binary has the retry fix.
+`tunnelctl install` is only for first install or hostnames outside the allowlist
+(Scenario B), and only after the installed binary has the retry fix.
 
 ## Knowing the installed "version" (git commit)
 

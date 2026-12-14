@@ -336,7 +336,7 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case key.Matches(msg, m.keys.Reload):
-		go func() { _ = m.client.Reload() }()
+		go func() { _, _ = m.client.Reload() }()
 		return m, nil
 	case key.Matches(msg, m.keys.Search):
 		m.setFocus(focusSearch)

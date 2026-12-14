@@ -104,7 +104,7 @@ sequenceDiagram
 | `kubectl` keeps crashing (>10 restarts / 60s) | Tunnel enters **Failing**, pauses for 5 min, then retries. Other tunnels keep running. |
 | A request arrives while a tunnel is reconnecting | Proxy returns a friendly HTML `503 Service Unavailable` with a `Retry-After`. Browser auto-retries and it just works a second later. |
 | The daemon itself crashes | launchd relaunches it within ~10 s (throttled). On next start, it re-reads the config, re-issues certs if needed, and resumes. |
-| Config changes | `tunnelctl reload` (or `SIGHUP`) — the supervisor diffs tunnels and starts/stops/keeps each one without dropping unrelated connections. |
+| Config changes | `tunnelctl reload` (or `SIGHUP`) — the supervisor diffs tunnels and starts/stops/keeps each one without dropping unrelated connections. New hostnames get their cert, and, when their suffix is in the root-owned allowlist, their `/etc/hosts` entry; removed hostnames lose both. No sudo, no daemon restart. |
 
 The guiding principle: **the daemon never dies because of a bad tunnel**. Every runner has its own goroutine with a `recover()`, every error is logged and bucketed to the offending tunnel, and the proxy keeps serving `503` for dead backends while the healthy ones remain untouched.
 
@@ -134,6 +134,14 @@ The script:
 
 From there, `kubetunneld` runs in the background as root, relaunches itself after crashes, and starts automatically at boot.
 
+**Optional — add hostnames without sudo**: allow the hostname suffixes you tunnel to, once:
+```bash
+sudo tunnelctl allow-suffix .staging.example.com
+```
+This writes the root-owned `/etc/kubetunnel/allowed-suffixes`. From then on, `tunnelctl reload` adds and removes `/etc/hosts` entries for hostnames under that suffix by itself. Without the file the daemon never edits `/etc/hosts` and `sudo tunnelctl install` keeps that job. The list is root-owned on purpose: the config and the control socket are writable by your user, so the allowlist is what stops any local process from pointing arbitrary domains at `127.0.0.1`. The daemon flags `--hosts-file` and `--allow-file` override both paths (useful to run a second, unprivileged daemon for testing).
+
+Tunnels can also live in `~/.config/kubetunnel/tunnels.d/*.yaml` (each file with a `tunnels:` key, loaded in alphabetical order after the main config), so tools can add and remove tunnels without rewriting a hand-edited config.
+
 **Optional — skip password prompts on every update**:
 ```bash
 ./scripts/install-sudoers.sh
@@ -142,15 +150,15 @@ This writes a `visudo`-validated snippet at `/etc/sudoers.d/kubetunnel-dev` that
 
 ## Using it with an AI agent
 
-[`AGENTS.md`](./AGENTS.md) is written for AI coding agents (Claude Code, Codex, Cursor and the like): prerequisites to check, the step-by-step recipe to add a tunnel for a hostname (how to find the Service behind it, `path_prefix`/`strip_prefix`, the order `cert-install`, then `reload`, then `sudo tunnelctl install`), how to diagnose a tunnel that is not `Running`, and how to update. A prompt that gets a fresh agent going:
+[`AGENTS.md`](./AGENTS.md) is written for AI coding agents (Claude Code, Codex, Cursor and the like): prerequisites to check, the step-by-step recipe to add a tunnel for a hostname (how to find the Service behind it, `path_prefix`/`strip_prefix`, `tunnels.d`, `reload` and the one-time `sudo tunnelctl allow-suffix`), how to diagnose a tunnel that is not `Running`, and how to update. A prompt that gets a fresh agent going:
 
 ```
 I use kubetunnel (https://github.com/asumaran/kubetunnel, cloned at ~/Developer/kubetunnel)
 to open internal Kubernetes URLs locally. Read AGENTS.md in that repo before doing
 anything. My kube context is <context>. I want https://<hostname>/ to work in my
 browser: find the Service behind that hostname in the cluster, add the tunnel to
-~/.config/kubetunnel/config.yaml, run cert-install and reload, and tell me the one
-sudo command I have to run myself. Verify with tunnelctl status and a curl that
+~/.config/kubetunnel/tunnels.d/, run tunnelctl reload, and if it skips the hostname
+tell me the one sudo command it prints. Verify with tunnelctl status and a curl that
 reports remote_ip=127.0.0.1.
 ```
 
@@ -165,9 +173,12 @@ tunnelctl logs --filter "level:error AND tunnel:api"
 tunnelctl logs --filter "status:5xx"                 # via proxy access log
 tunnelctl logs --filter "duration_ms:>500"
 tunnelctl restart --name api                         # force restart one tunnel
-tunnelctl reload                                     # hot-reload config
+tunnelctl status --json                              # same, as JSON (+ each tunnel's source file)
+tunnelctl reload                                     # hot-reload config, certs and hosts entries (--json)
 tunnelctl debug --name api                           # dump config + recent entries
-tunnelctl shutdown                                   # launchd will relaunch
+sudo tunnelctl allow-suffix .example.com             # let reload map hostnames under a suffix
+tunnelctl allow-suffix --list                        # show the allowed suffixes
+tunnelctl shutdown --yes                             # stop the daemon; launchd does NOT relaunch it
 sudo tunnelctl uninstall                             # remove hosts entries + plist
 ```
 
@@ -260,7 +271,8 @@ git rev-parse --short HEAD   # the working tree, for comparison
 ## Troubleshooting
 
 - **`daemon unreachable: dial unix /var/run/kubetunnel.sock: no such file`** — launchd isn't running the daemon. Check with `sudo launchctl print system/dev.kubetunnel`; force-start with `sudo launchctl kickstart -k system/dev.kubetunnel`; inspect `~/Library/Logs/kubetunnel/daemon.err.log`.
-- **`no certificate available (SNI=...)`** — mkcert didn't issue a cert for that hostname. Re-run `tunnelctl cert-install`.
+- **TLS error with `no certificate for "<host>"`** — the daemon has no cert for that hostname (it is not in the config, or mkcert failed: `tunnelctl reload` lists it under `cert !`). Run `tunnelctl cert-install` once, then `tunnelctl reload`.
+- **`tunnelctl reload` says `hosts skipped <host>`** — its suffix is not in `/etc/kubetunnel/allowed-suffixes`. Run the `fix:` command it prints (`sudo tunnelctl allow-suffix ...`), or `sudo tunnelctl install` for a one-off hostname.
 - **`kubectl exited: exit status 1` + `executable gke-gcloud-auth-plugin not found`** — the launchd `PATH` doesn't see your gcloud SDK install. Add the SDK's `bin` directory under `environment.path_additions` in your config and `tunnelctl reload`.
 - **`kubectl exited: exit status 1` + `You must be logged in to the server`** — auth tokens expired. Run `gcloud auth login` (or `aws eks update-kubeconfig`, etc.) and let the supervisor's backoff retry pick it up.
 - **`:443 bind: permission denied`** — the daemon has to run as root to listen on a privileged port. That's what the LaunchDaemon plist is for; a `LaunchAgent` (per-user) won't work on `:443`.

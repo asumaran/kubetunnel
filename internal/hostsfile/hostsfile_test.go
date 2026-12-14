@@ -130,3 +130,93 @@ func TestContains(t *testing.T) {
 		t.Error("should contain block after install")
 	}
 }
+
+func TestInstallRejectsInvalidHostname(t *testing.T) {
+	p := newTempHosts(t, sampleHosts)
+	for _, h := range []string{"a b.test", "a.test\n1.2.3.4 evil.com", "a/b.test", ""} {
+		if err := Install(p, []string{"ok.test", h}); err == nil {
+			t.Fatalf("Install accepted %q", h)
+		}
+	}
+	if read(t, p) != sampleHosts {
+		t.Fatal("hosts file changed after a rejected Install")
+	}
+}
+
+func TestBlockReadsManagedHostnames(t *testing.T) {
+	p := newTempHosts(t, sampleHosts+"127.0.0.1 outside.test\n")
+	got, err := Block(p)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("no block: got %v, %v", got, err)
+	}
+	if err := Install(p, []string{"foo.test", "Bar.Test"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Block(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "foo.test,bar.test" {
+		t.Fatalf("got %v", got)
+	}
+	if _, err := Block(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("expected error for a missing file")
+	}
+}
+
+func TestDesired(t *testing.T) {
+	allowed := func(h string) bool { return strings.HasSuffix(h, ".example.test") }
+	cases := []struct {
+		name                           string
+		config, current                []string
+		block, added, removed, skipped string
+	}{
+		{
+			name:   "allowed hostname is added",
+			config: []string{"a.example.test"},
+			block:  "a.example.test", added: "a.example.test",
+		},
+		{
+			name:   "outside the allowlist is skipped",
+			config: []string{"a.example.test", "b.other.test"},
+			block:  "a.example.test", added: "a.example.test", skipped: "b.other.test",
+		},
+		{
+			name:    "inherited hostname outside the allowlist is kept",
+			config:  []string{"legacy.other.test", "a.example.test"},
+			current: []string{"legacy.other.test"},
+			block:   "legacy.other.test,a.example.test", added: "a.example.test",
+		},
+		{
+			name:    "hostname gone from config is removed, even if allowed",
+			config:  []string{"a.example.test"},
+			current: []string{"a.example.test", "gone.example.test", "gone.other.test"},
+			block:   "a.example.test", removed: "gone.example.test,gone.other.test",
+		},
+		{
+			name:    "no change",
+			config:  []string{"a.example.test", "A.example.test"},
+			current: []string{"a.example.test"},
+			block:   "a.example.test",
+		},
+		{
+			name:    "empty config empties the block",
+			current: []string{"a.example.test"},
+			removed: "a.example.test",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := Desired(c.config, c.current, allowed)
+			check := func(what string, got []string, want string) {
+				if strings.Join(got, ",") != want {
+					t.Errorf("%s = %v, want %q", what, got, want)
+				}
+			}
+			check("block", p.Block, c.block)
+			check("added", p.Added, c.added)
+			check("removed", p.Removed, c.removed)
+			check("skipped", p.Skipped, c.skipped)
+		})
+	}
+}
