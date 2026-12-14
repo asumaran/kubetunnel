@@ -535,3 +535,39 @@ func TestWildcardVirtualServiceLosesToExactLaterKind(t *testing.T) {
 		t.Fatalf("routes = %+v", res.Routes)
 	}
 }
+
+// Between wildcard matches the more specific one wins whatever the kind;
+// a broader wildcard in a later kind loses to the earlier, narrower one.
+func TestMoreSpecificWildcardWinsAcrossKinds(t *testing.T) {
+	k := newFake(t)
+	k.lists["httproutes.gateway.networking.k8s.io"] = "httproutes-wild-exact.json"
+	res := find(t, k, "x.deep.wild.example.test")
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "HTTPRoute", Namespace: "web", Name: "deep"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "VirtualService web/wild matches only by wildcard; the more specific wildcard of the HTTPRoute wins") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+	// *.example.test (HTTPRoute broad) is broader than *.wild.example.test.
+	res = find(t, k, "c.wild.example.test")
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "VirtualService", Namespace: "web", Name: "wild"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "HTTPRoute web/broad matches only by wildcard") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+}
+
+// A later kind that cannot be listed may hold the exact match, so its error
+// stops the search even with a wildcard candidate; the notes so far survive.
+func TestListErrorAfterWildcardCandidateStops(t *testing.T) {
+	k := newFake(t)
+	k.errs["ingresses.networking.k8s.io"] = `Error from server (Forbidden): ingresses.networking.k8s.io is forbidden`
+	res, err := Find(context.Background(), k, Options{Context: "ctx"}, "other.stage.example.com")
+	if err == nil || errors.Is(err, ErrNoRoute) || !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("err = %v", err)
+	}
+	if res == nil || !strings.Contains(strings.Join(res.Notes, "\n"), "comms/sftp-wild skipped") {
+		t.Fatalf("res = %+v", res)
+	}
+}

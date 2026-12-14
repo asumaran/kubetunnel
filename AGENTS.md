@@ -176,8 +176,8 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
    ignored, and so are VirtualServices with only `tcp` or `tls` routes (a
    `notes` line each). An object that lists the hostname exactly beats one
    that covers it through a wildcard (`*.example.com`), whatever the kind;
-   between equal matches the earlier kind wins, and a wildcard object passed
-   over gets a `notes` line. Several VirtualServices for one host are merged
+   between wildcards the more specific one (longer suffix) wins, on a tie
+   the earlier kind, and a wildcard object passed over gets a `notes` line. Several VirtualServices for one host are merged
    when their paths do not overlap. A headless backend Service
    (`clusterIP: None`) with a selector is a valid target: port-forward picks
    one of its pods, and `notes` says so. `--service/--port` skip discovery.

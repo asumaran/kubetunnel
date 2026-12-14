@@ -100,6 +100,7 @@ func Find(ctx context.Context, k Kubectl, opts Options, host string) (*Result, e
 	type candidate struct {
 		idx     int
 		matched []json.RawMessage
+		depth   int // length of the wildcard's suffix: longer is more specific
 	}
 	var wild *candidate
 	for i, kd := range kinds {
@@ -109,19 +110,28 @@ func Find(ctx context.Context, k Kubectl, opts Options, host string) (*Result, e
 				res.Notes = append(res.Notes, fmt.Sprintf("%s: the cluster does not serve %s", kd.kind, kd.resource))
 				continue
 			}
-			return nil, err
+			// Even with a wildcard candidate in hand: an unreadable kind
+			// may hold the exact match. res keeps the notes so far.
+			return res, err
 		}
-		exact, wildcard := matchHost(items, host, kd.hosts)
+		exact, wildcard, depth := matchHost(items, host, kd.hosts)
 		exact = keepServing(res, kd.kind, kd.serves, exact)
 		wildcard = keepServing(res, kd.kind, kd.serves, wildcard)
 		if len(exact) > 0 {
 			if wild != nil {
-				noteSkippedWildcard(res, kinds[wild.idx].kind, wild.matched, kd.kind)
+				noteSkippedWildcard(res, kinds[wild.idx].kind, wild.matched, kd.kind+" that lists the hostname exactly")
 			}
 			return translate(ctx, k, opts, res, i, exact, host)
 		}
-		if len(wildcard) > 0 && wild == nil {
-			wild = &candidate{idx: i, matched: wildcard}
+		// Between wildcards the more specific one wins whatever the kind;
+		// on a tie, the earlier kind.
+		if len(wildcard) > 0 && (wild == nil || depth > wild.depth) {
+			if wild != nil {
+				noteSkippedWildcard(res, kinds[wild.idx].kind, wild.matched, "more specific wildcard of the "+kd.kind)
+			}
+			wild = &candidate{idx: i, matched: wildcard, depth: depth}
+		} else if len(wildcard) > 0 {
+			noteSkippedWildcard(res, kd.kind, wildcard, "equally or more specific wildcard of the "+kinds[wild.idx].kind)
 		}
 	}
 	if wild != nil {
@@ -150,7 +160,7 @@ func keepServing(res *Result, kind string, serves func(json.RawMessage) (bool, s
 func noteSkippedWildcard(res *Result, kind string, matched []json.RawMessage, winner string) {
 	for _, raw := range matched {
 		m := metaOf(raw)
-		res.Notes = append(res.Notes, fmt.Sprintf("%s %s/%s matches only by wildcard; the %s that lists the hostname exactly wins", kind, m.Namespace, m.Name, winner))
+		res.Notes = append(res.Notes, fmt.Sprintf("%s %s/%s matches only by wildcard; the %s wins", kind, m.Namespace, m.Name, winner))
 	}
 }
 
@@ -213,26 +223,30 @@ func list(ctx context.Context, k Kubectl, opts Options, resource string) ([]json
 }
 
 // matchHost splits the objects that list host exactly from those that only
-// cover it through a wildcard ("*.example.com").
-func matchHost(items []json.RawMessage, host string, hostsOf func(json.RawMessage) []string) (exact, wild []json.RawMessage) {
+// cover it through a wildcard ("*.example.com"). Of the wildcard ones it
+// keeps the most specific (longest suffix), and returns that suffix length.
+func matchHost(items []json.RawMessage, host string, hostsOf func(json.RawMessage) []string) (exact, wild []json.RawMessage, depth int) {
 	for _, raw := range items {
-		e, w := false, false
+		e, w := false, 0
 		for _, h := range hostsOf(raw) {
 			h = dnsname.Normalize(strings.TrimSpace(h))
 			switch {
 			case h == host:
 				e = true
 			case strings.HasPrefix(h, "*.") && strings.HasSuffix(host, h[1:]) && len(host) > len(h)-1:
-				w = true
+				w = max(w, len(h)-1)
 			}
 		}
-		if e {
+		switch {
+		case e:
 			exact = append(exact, raw)
-		} else if w {
+		case w > depth:
+			wild, depth = []json.RawMessage{raw}, w
+		case w > 0 && w == depth:
 			wild = append(wild, raw)
 		}
 	}
-	return exact, wild
+	return exact, wild, depth
 }
 
 type objMeta struct {
