@@ -235,6 +235,7 @@ waitLoop:
 			t.mu.Lock()
 			t.startedAt = readyAt
 			t.healthOK = true
+			t.lastError = "" // a recovered tunnel must not keep reporting the old failure
 			t.mu.Unlock()
 			t.authRecovered()
 			t.logger.Daemon("info", t.cfg.Name, "ready", "tunnel ready",

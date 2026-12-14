@@ -8,33 +8,107 @@
       "metadata": {
         "name": "shop",
         "namespace": "web",
-        "managedFields": [{"manager": "kubectl"}],
-        "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+        "managedFields": [
+          {
+            "manager": "kubectl"
+          }
+        ],
+        "annotations": {
+          "kubectl.kubernetes.io/last-applied-configuration": "{}"
+        }
       },
       "spec": {
-        "hosts": ["shop.example.test"],
-        "gateways": ["istio-system/public"],
+        "hosts": [
+          "shop.example.test"
+        ],
+        "gateways": [
+          "istio-system/public"
+        ],
         "http": [
           {
             "name": "api",
-            "match": [{"uri": {"prefix": "/api/"}}],
-            "rewrite": {"uri": "/"},
-            "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/api/"
+                }
+              }
+            ],
+            "rewrite": {
+              "uri": "/"
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8080
+                  }
+                }
+              }
+            ]
           },
           {
             "name": "static",
-            "match": [{"uri": {"prefix": "/static"}}, {"uri": {"prefix": "/assets"}}],
-            "headers": {"response": {"set": {"cache-control": "max-age=60"}}},
-            "route": [{"destination": {"host": "static.cdn.svc.cluster.local", "port": {"number": 80}}}]
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/static"
+                }
+              },
+              {
+                "uri": {
+                  "prefix": "/assets"
+                }
+              }
+            ],
+            "headers": {
+              "response": {
+                "set": {
+                  "cache-control": "max-age=60"
+                }
+              }
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "static.cdn.svc.cluster.local",
+                  "port": {
+                    "number": 80
+                  }
+                }
+              }
+            ]
           },
           {
             "name": "api-v2",
-            "match": [{"uri": {"prefix": "/api/v2"}}],
-            "route": [{"destination": {"host": "api-v2.web", "port": {"number": 80}}}]
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/api/v2"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api-v2.web",
+                  "port": {
+                    "number": 80
+                  }
+                }
+              }
+            ]
           },
           {
             "name": "default",
-            "route": [{"destination": {"host": "frontend"}}]
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
           }
         ]
       }
@@ -42,82 +116,526 @@
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "odd", "namespace": "web"},
+      "metadata": {
+        "name": "odd",
+        "namespace": "web"
+      },
       "spec": {
-        "hosts": ["odd.example.test"],
+        "hosts": [
+          "odd.example.test"
+        ],
         "http": [
-          {"name": "regex", "match": [{"uri": {"regex": "^/r/[0-9]+"}}], "route": [{"destination": {"host": "api"}}]},
-          {"name": "canary", "match": [{"uri": {"prefix": "/c"}}], "route": [
-            {"destination": {"host": "api"}, "weight": 90},
-            {"destination": {"host": "api-v2"}, "weight": 10}
-          ]},
-          {"name": "by-header", "match": [{"headers": {"x-beta": {"exact": "1"}}}], "route": [{"destination": {"host": "api"}}]},
-          {"name": "exact", "match": [{"uri": {"exact": "/health"}}], "route": [{"destination": {"host": "api"}}]},
-          {"name": "external", "match": [{"uri": {"prefix": "/ext"}}], "route": [{"destination": {"host": "api.partner.example.com"}}]},
-          {"name": "rewrite", "match": [{"uri": {"prefix": "/old"}}], "rewrite": {"uri": "/new"}, "route": [{"destination": {"host": "api"}}]},
-          {"name": "headless", "match": [{"uri": {"prefix": "/headless"}}], "route": [{"destination": {"host": "headless"}}]},
-          {"name": "redirect", "match": [{"uri": {"prefix": "/go"}}], "redirect": {"uri": "/"}},
-          {"name": "rest", "route": [{"destination": {"host": "frontend"}}]}
+          {
+            "name": "regex",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^/r/[0-9]+"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          },
+          {
+            "name": "canary",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/c"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                },
+                "weight": 90
+              },
+              {
+                "destination": {
+                  "host": "api-v2"
+                },
+                "weight": 10
+              }
+            ]
+          },
+          {
+            "name": "by-header",
+            "match": [
+              {
+                "headers": {
+                  "x-beta": {
+                    "exact": "1"
+                  }
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          },
+          {
+            "name": "exact",
+            "match": [
+              {
+                "uri": {
+                  "exact": "/health"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          },
+          {
+            "name": "external",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/ext"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api.partner.example.com"
+                }
+              }
+            ]
+          },
+          {
+            "name": "rewrite",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/old"
+                }
+              }
+            ],
+            "rewrite": {
+              "uri": "/new"
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          },
+          {
+            "name": "headless",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/headless"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "headless"
+                }
+              }
+            ]
+          },
+          {
+            "name": "redirect",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/go"
+                }
+              }
+            ],
+            "redirect": {
+              "uri": "/"
+            }
+          },
+          {
+            "name": "rest",
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
         ]
       }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "wild", "namespace": "web"},
+      "metadata": {
+        "name": "wild",
+        "namespace": "web"
+      },
       "spec": {
-        "hosts": ["*.wild.example.test"],
-        "http": [{"route": [{"destination": {"host": "frontend", "port": {"number": 80}}}]}]
+        "hosts": [
+          "*.wild.example.test"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend",
+                  "port": {
+                    "number": 80
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
       }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "twin-a", "namespace": "web"},
-      "spec": {"hosts": ["twin.example.test"], "http": [{"route": [{"destination": {"host": "api"}}]}]}
+      "metadata": {
+        "name": "twin-a",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "twin.example.test"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "twin-b", "namespace": "web"},
-      "spec": {"hosts": ["twin.example.test"], "http": [{"route": [{"destination": {"host": "frontend"}}]}]}
+      "metadata": {
+        "name": "twin-b",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "twin.example.test"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "split-a", "namespace": "web"},
-      "spec": {"hosts": ["split.example.test"], "http": [{"match": [{"uri": {"prefix": "/a/"}}], "rewrite": {"uri": "/"}, "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]}]}
+      "metadata": {
+        "name": "split-a",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "split.example.test"
+        ],
+        "http": [
+          {
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/a/"
+                }
+              }
+            ],
+            "rewrite": {
+              "uri": "/"
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8080
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "split-b", "namespace": "cdn"},
-      "spec": {"hosts": ["split.example.test"], "http": [{"match": [{"uri": {"prefix": "/b"}}], "route": [{"destination": {"host": "static", "port": {"number": 80}}}]}]}
+      "metadata": {
+        "name": "split-b",
+        "namespace": "cdn"
+      },
+      "spec": {
+        "hosts": [
+          "split.example.test"
+        ],
+        "http": [
+          {
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/b"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "static",
+                  "port": {
+                    "number": 80
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "rx", "namespace": "web"},
-      "spec": {"hosts": ["rx.example.test"], "http": [
-        {"name": "regex-rewrite", "match": [{"uri": {"prefix": "/v1"}}], "rewrite": {"uriRegexRewrite": {"match": "^/v1(.*)$", "rewrite": "\\1"}}, "route": [{"destination": {"host": "api"}}]},
-        {"name": "authority", "match": [{"uri": {"prefix": "/v2"}}], "rewrite": {"authority": "api.web.svc.cluster.local"}, "route": [{"destination": {"host": "api"}}]}
-      ]}
+      "metadata": {
+        "name": "rx",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "rx.example.test"
+        ],
+        "http": [
+          {
+            "name": "regex-rewrite",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/v1"
+                }
+              }
+            ],
+            "rewrite": {
+              "uriRegexRewrite": {
+                "match": "^/v1(.*)$",
+                "rewrite": "\\1"
+              }
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          },
+          {
+            "name": "authority",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/v2"
+                }
+              }
+            ],
+            "rewrite": {
+              "authority": "api.web.svc.cluster.local"
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          }
+        ],
+        "gateways": [
+          "istio-system/public"
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "mesh-only", "namespace": "web"},
-      "spec": {"hosts": ["mesh.example.test"], "gateways": ["mesh"], "http": [{"route": [{"destination": {"host": "api"}}]}]}
+      "metadata": {
+        "name": "mesh-only",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "mesh.example.test"
+        ],
+        "gateways": [
+          "mesh"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          }
+        ]
+      }
     },
     {
       "apiVersion": "networking.istio.io/v1beta1",
       "kind": "VirtualService",
-      "metadata": {"name": "edges", "namespace": "web"},
-      "spec": {"hosts": ["edges.example.test"], "gateways": ["istio-system/public", "mesh"], "http": [
-        {"name": "api", "match": [{"uri": {"prefix": "/api"}}], "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]},
-        {"name": "apidocs", "match": [{"uri": {"prefix": "/apidocs"}}], "route": [{"destination": {"host": "frontend"}}]},
-        {"name": "mesh-rule", "match": [{"uri": {"prefix": "/internal"}, "gateways": ["mesh"]}], "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]}
-      ]}
+      "metadata": {
+        "name": "edges",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "edges.example.test"
+        ],
+        "gateways": [
+          "istio-system/public",
+          "mesh"
+        ],
+        "http": [
+          {
+            "name": "api",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/api"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8080
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "apidocs",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/apidocs"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          },
+          {
+            "name": "mesh-rule",
+            "match": [
+              {
+                "uri": {
+                  "prefix": "/internal"
+                },
+                "gateways": [
+                  "mesh"
+                ]
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8080
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.istio.io/v1beta1",
+      "kind": "VirtualService",
+      "metadata": {
+        "name": "implicit-mesh",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "ing.example.test"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "api"
+                }
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }

@@ -244,7 +244,14 @@ func Close(ctx context.Context, deps Deps, opts CloseOptions) *CloseResult {
 	reload, err := deps.Daemon.Reload()
 	if err != nil {
 		undo()
-		return r.fail(ExitError, "reload failed (files restored): %v", err)
+		note := "files restored"
+		// The daemon may have applied the edit before failing or timing
+		// out: reload again so it follows the restored files.
+		if _, rerr := deps.Daemon.Reload(); rerr != nil {
+			note += "; the compensating reload failed too: " + rerr.Error()
+			r.Next = append(r.Next, deps.CLI.Status(), deps.CLI.Reload())
+		}
+		return r.fail(ExitError, "reload failed (%s): %v", note, err)
 	}
 	r.Reload = reload
 	unlock()

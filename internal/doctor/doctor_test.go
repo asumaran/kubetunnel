@@ -287,3 +287,12 @@ func TestNextCommandsAreQuoted(t *testing.T) {
 		t.Fatalf("allow = %s", got)
 	}
 }
+
+// A tunnel that recovered keeps no stale "not found": Running wins.
+func TestRunningTunnelIsNotTargetGone(t *testing.T) {
+	w := newWorld()
+	w.hosts = block("127.0.0.1\ta.example.test")
+	w.running("a")
+	w.daemon.tunnels[0].LastError = `kubectl exited: exit status 1: Error from server (NotFound): services "a" not found`
+	expect(t, w.run(t, "a.example.test"), TunneledOK)
+}

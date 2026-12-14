@@ -50,23 +50,18 @@ type stringMatch struct {
 }
 
 // vsHosts returns the hosts a VirtualService serves from outside the mesh.
-// One bound only to the mesh (`gateways: [mesh]`) never sees a request for
+// One bound only to the mesh (`gateways: [mesh]`, or no gateways) never sees a request for
 // the public hostname, so it does not count.
 func vsHosts(raw json.RawMessage) []string {
 	var o vsObject
 	_ = json.Unmarshal(raw, &o)
-	if len(o.Spec.Gateways) > 0 {
-		public := false
-		for _, g := range o.Spec.Gateways {
-			if g != "mesh" {
-				public = true
-			}
-		}
-		if !public {
-			return nil
+	// An omitted gateways field means mesh only (Istio's default).
+	for _, g := range o.Spec.Gateways {
+		if g != "mesh" {
+			return o.Spec.Hosts
 		}
 	}
-	return o.Spec.Hosts
+	return nil
 }
 
 // virtualService translates the http routes in order. Istio picks the first

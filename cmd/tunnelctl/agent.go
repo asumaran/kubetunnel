@@ -7,7 +7,6 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/asumaran/kubetunnel/internal/config"
 	"github.com/asumaran/kubetunnel/internal/doctor"
@@ -233,6 +232,7 @@ Exit status: 0 opened (or already open) and verified, or a dry run; 1 error;
 			defer cancel()
 			opts.URL = args[0]
 			opts.ConfigPath = configPath
+			opts.JSON = jsonOut
 			r := tunnelops.Open(ctx, opsDeps(), opts)
 			if jsonOut {
 				if err := printJSON(r); err != nil {
@@ -253,7 +253,7 @@ Exit status: 0 opened (or already open) and verified, or a dry run; 1 error;
 	c.Flags().StringVar(&opts.Service, "service", "", "skip discovery: tunnel the whole host to this Service")
 	c.Flags().IntVar(&opts.Port, "port", 0, "Service port for --service")
 	c.Flags().BoolVar(&opts.DryRun, "dry-run", false, "discover and print the tunnels without writing anything")
-	c.Flags().DurationVar(&opts.Wait, "wait", 60*time.Second, "how long to wait for the tunnels to be Running")
+	c.Flags().DurationVar(&opts.Wait, "wait", tunnelops.DefaultWait, "how long to wait for the tunnels to be Running")
 	c.Flags().BoolVar(&jsonOut, "json", false, "print the result as JSON")
 	return c
 }

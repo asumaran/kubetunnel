@@ -55,6 +55,9 @@ type Daemon interface {
 	Reload() (*control.ReloadResponse, error)
 }
 
+// DefaultWait is open's --wait default.
+const DefaultWait = 60 * time.Second
+
 // PortRange is where open picks local ports.
 var PortRange = [2]int{41000, 41999}
 
@@ -98,6 +101,9 @@ type OpenOptions struct {
 	DryRun    bool
 	// Wait bounds how long open waits for the new tunnels to be Running.
 	Wait time.Duration
+	// JSON only travels into the suggested retry command (output is the
+	// caller's business).
+	JSON bool
 	// ConfigPath is read when the daemon is down (only --dry-run works
 	// then); otherwise the daemon's own config path is used.
 	ConfigPath string
@@ -117,6 +123,12 @@ func (o OpenOptions) Flags() []string {
 	add("service", o.Service)
 	if o.Port != 0 {
 		f = append(f, "--port", fmt.Sprint(o.Port))
+	}
+	if o.Wait != 0 && o.Wait != DefaultWait {
+		f = append(f, "--wait", o.Wait.String())
+	}
+	if o.JSON {
+		f = append(f, "--json")
 	}
 	return f
 }

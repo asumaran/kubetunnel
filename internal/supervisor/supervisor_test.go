@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -401,4 +402,29 @@ func TestLastErrorKeepsKubectlStderr(t *testing.T) {
 	}
 	st, _ := s.StatusFor("foo")
 	t.Fatalf("last_error never carried kubectl's error: %q", st.LastError)
+}
+
+func TestLastErrorClearedWhenRunningAgain(t *testing.T) {
+	logger := newTestLogger(t)
+	marker := filepath.Join(t.TempDir(), "failed-once")
+	script := `if [ ! -f ` + marker + ` ]; then touch ` + marker + `; echo 'Error from server (NotFound): services "fake" not found' >&2; exit 1; fi; printf 'Forwarding from 127.0.0.1:19001\n'; sleep 60`
+	s := New(logger, fakeExecer{script: script})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx, testConfig("foo")); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := s.StatusFor("foo"); st.State == StateRunning {
+			if st.LastError != "" {
+				t.Fatalf("Running tunnel kept last_error %q", st.LastError)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, _ := s.StatusFor("foo")
+	t.Fatalf("never recovered: %+v", st)
 }

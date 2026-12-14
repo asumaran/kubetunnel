@@ -307,6 +307,15 @@ func TestIstioHost(t *testing.T) {
 	}
 }
 
+// ing.example.test has a VirtualService without gateways (mesh only, by
+// Istio's default) and the Ingress that really serves it.
+func TestImplicitMeshVirtualServiceIsIgnored(t *testing.T) {
+	res := find(t, newFake(t), "ing.example.test")
+	if len(res.Routes) != 1 || res.Routes[0].Kind != "Ingress" {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+}
+
 func TestMeshOnlyVirtualServiceIsIgnored(t *testing.T) {
 	_, err := Find(context.Background(), newFake(t), Options{Context: "ctx"}, "mesh.example.test")
 	if !errors.Is(err, ErrNoRoute) {

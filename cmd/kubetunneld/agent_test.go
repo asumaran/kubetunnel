@@ -23,7 +23,7 @@ func (fakeKubectl) Run(_ context.Context, args ...string) ([]byte, error) {
 	switch {
 	case strings.Contains(joined, "get virtualservices"):
 		return []byte(`{"items":[{"metadata":{"name":"shop","namespace":"web"},"spec":{
-			"hosts":["shop.example.test","plain.example.test"],
+			"hosts":["shop.example.test","plain.example.test"],"gateways":["istio-system/public"],
 			"http":[
 				{"match":[{"uri":{"prefix":"/api/"}}],"rewrite":{"uri":"/"},"route":[{"destination":{"host":"api","port":{"number":8080}}}]},
 				{"route":[{"destination":{"host":"frontend"}}]}
@@ -209,7 +209,7 @@ func TestOpenSuffixNotAllowed(t *testing.T) {
 	}
 	wantFix := "sudo tunnelctl allow-suffix .other.test --file " + a.allowFile
 	wantNext := wantFix + " && tunnelctl --socket " + a.sock +
-		" open https://x.other.test/ --group g --context ctx --namespace web --service frontend --port 80"
+		" open https://x.other.test/ --group g --context ctx --namespace web --service frontend --port 80 --wait 5s"
 	if r.Fix != wantFix || len(r.Next) != 1 || r.Next[0] != wantNext {
 		t.Fatalf("fix = %q\nnext = %q\nwant %q", r.Fix, r.Next, wantNext)
 	}
@@ -248,7 +248,7 @@ type manualKubectl struct{}
 
 func (manualKubectl) Run(_ context.Context, args ...string) ([]byte, error) {
 	if strings.Contains(strings.Join(args, " "), "get virtualservices") {
-		return []byte(`{"items":[{"metadata":{"name":"shop","namespace":"web"},"spec":{"hosts":["shop.example.test"],
+		return []byte(`{"items":[{"metadata":{"name":"shop","namespace":"web"},"spec":{"hosts":["shop.example.test"],"gateways":["gw"],
 			"http":[{"route":[{"destination":{"host":"a"},"weight":50},{"destination":{"host":"b"},"weight":50}]}]}}]}`), nil
 	}
 	return []byte(`{"items":[]}`), nil

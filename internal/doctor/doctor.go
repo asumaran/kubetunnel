@@ -227,7 +227,7 @@ func Run(ctx context.Context, deps Deps, arg string) (*Report, error) {
 
 	// Discovery rule.
 	if deps.LoadConfig != nil && configPath != "" {
-		if cfg, err := deps.LoadConfig(configPath); err == nil {
+		if cfg, err := deps.LoadConfig(configPath); err == nil && cfg.ValidateDiscovery() == nil {
 			if rule := cfg.DiscoveryFor(host); rule != nil {
 				r.Discovery = &DiscoveryFacts{Suffix: rule.Suffix, KubeContext: rule.KubeContext}
 			}
@@ -438,7 +438,7 @@ func decide(r *Report, cli CLI) {
 	}
 
 	for _, t := range r.Tunnels {
-		if targetGoneRe.MatchString(t.LastError) {
+		if t.State != string(supervisor.StateRunning) && targetGoneRe.MatchString(t.LastError) {
 			set(TargetGone, fmt.Sprintf("tunnel %s points at something that no longer exists: %s", t.Name, t.LastError),
 				cli.Close(r.Host), open)
 			return

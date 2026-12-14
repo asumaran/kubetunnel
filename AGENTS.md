@@ -172,7 +172,8 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
    VirtualService, then HTTPRoute, then Ingress; a kind the cluster does not
    serve is skipped (a `notes` line), any other kubectl error (auth, RBAC,
    network, also when reading a Service) stops with exit 1. VirtualServices
-   bound only to `mesh` are ignored. Several VirtualServices for one host are merged
+   bound only to `mesh` (or with no `gateways`, Istio's mesh default) are
+   ignored. Several VirtualServices for one host are merged
    when their paths do not overlap. `--service/--port` skip discovery.
 4. Translation: one tunnel per path prefix (prefix `/` is the catch-all), a
    prefix rewrite to `/` becomes `strip_prefix`, named or omitted ports are
