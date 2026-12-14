@@ -64,6 +64,19 @@ func vsHosts(raw json.RawMessage) []string {
 	return nil
 }
 
+// vsServesHTTP reports whether a VirtualService has http routes; one with
+// only tcp or tls routes never answers an HTTP request for the host.
+func vsServesHTTP(raw json.RawMessage) (bool, string) {
+	var o vsObject
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return true, "" // let the translator report it
+	}
+	if len(o.Spec.HTTP) == 0 {
+		return false, "it has no http routes (tcp or tls only)"
+	}
+	return true, ""
+}
+
 // virtualService translates the http routes in order. Istio picks the first
 // route that matches; kubetunnel picks the longest path prefix. Dropping
 // every prefix an earlier route already covers makes both agree.

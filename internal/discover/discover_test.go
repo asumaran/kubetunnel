@@ -445,3 +445,93 @@ func TestRegexRoutesTranslate(t *testing.T) {
 		}
 	}
 }
+
+// A wildcard VirtualService with only tcp routes, in another namespace, must
+// not hide the HTTPRoute that lists the hostname exactly. The HTTPRoute's
+// backend is a headless Service with a selector: a valid target, with a note.
+func TestTCPWildcardVirtualServiceDoesNotShadowExactHTTPRoute(t *testing.T) {
+	res := find(t, newFake(t), "app.stage.example.com")
+	if len(res.Manual) != 0 {
+		t.Fatalf("unexpected manual: %v", manualReasons(res))
+	}
+	want := []Backend{{Namespace: "shop", Service: "app-exposer", Port: 80}}
+	if !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends:\n got %+v\nwant %+v", res.Backends, want)
+	}
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "HTTPRoute", Namespace: "shop", Name: "app-exposer"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	notes := strings.Join(res.Notes, "\n")
+	for _, n := range []string{
+		"VirtualService comms/sftp-wild skipped: it has no http routes (tcp or tls only)",
+		"Service shop/app-exposer is a headless Service: port-forward picks one of its pods",
+	} {
+		if !strings.Contains(notes, n) {
+			t.Errorf("missing note %q in:\n%s", n, notes)
+		}
+	}
+}
+
+// With nothing else serving the host, a tcp-only wildcard VirtualService is
+// not a route: the result is "no route", with the skip noted.
+func TestTCPOnlyVirtualServiceAloneIsNoRoute(t *testing.T) {
+	res, err := Find(context.Background(), newFake(t), Options{Context: "ctx"}, "other.stage.example.com")
+	if !errors.Is(err, ErrNoRoute) {
+		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "comms/sftp-wild skipped") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+}
+
+// The inverse: an exact VirtualService beats a wildcard HTTPRoute, even
+// though HTTPRoute is the kind listed later.
+func TestExactVirtualServiceBeatsWildcardHTTPRoute(t *testing.T) {
+	res := find(t, newFake(t), "api.edge.example.com")
+	want := []Backend{{Namespace: "web", Service: "api", Port: 8080}}
+	if len(res.Manual) != 0 || !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends %+v manual %v", res.Backends, manualReasons(res))
+	}
+	if len(res.Routes) != 1 || res.Routes[0].Kind != "VirtualService" {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	for _, n := range res.Notes {
+		if strings.Contains(n, "headless") {
+			t.Errorf("unexpected headless note: %s", n)
+		}
+	}
+}
+
+// An exact VirtualService that only passes TLS through is skipped; the
+// wildcard HTTPRoute that does serve HTTP is used.
+func TestExactTLSOnlyVirtualServiceFallsBackToWildcard(t *testing.T) {
+	res := find(t, newFake(t), "tls.edge.example.com")
+	want := []Backend{{Namespace: "web", Service: "frontend", Port: 80}}
+	if len(res.Manual) != 0 || !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends %+v manual %v", res.Backends, manualReasons(res))
+	}
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "HTTPRoute", Namespace: "web", Name: "edge-wild"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "VirtualService web/tls-pass skipped") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+}
+
+// An HTTP wildcard VirtualService still serves a host no other kind lists
+// exactly, and loses to one that does, with a note.
+func TestWildcardVirtualServiceLosesToExactLaterKind(t *testing.T) {
+	k := newFake(t)
+	k.lists["httproutes.gateway.networking.k8s.io"] = "httproutes-wild-exact.json"
+	res := find(t, k, "b.wild.example.test")
+	if len(res.Routes) != 1 || res.Routes[0].Kind != "HTTPRoute" {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "VirtualService web/wild matches only by wildcard; the HTTPRoute that lists the hostname exactly wins") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+	res = find(t, k, "a.wild.example.test")
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "VirtualService", Namespace: "web", Name: "wild"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+}

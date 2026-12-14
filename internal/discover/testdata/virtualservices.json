@@ -797,6 +797,109 @@
           }
         ]
       }
+    },
+    {
+      "apiVersion": "networking.istio.io/v1",
+      "kind": "VirtualService",
+      "metadata": {
+        "name": "sftp-wild",
+        "namespace": "comms"
+      },
+      "spec": {
+        "hosts": [
+          "*.stage.example.com"
+        ],
+        "gateways": [
+          "default/tcp-gateway"
+        ],
+        "tcp": [
+          {
+            "match": [
+              {
+                "port": 22
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "sftp.comms.svc.cluster.local",
+                  "port": {
+                    "number": 22
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.istio.io/v1",
+      "kind": "VirtualService",
+      "metadata": {
+        "name": "api",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "api.edge.example.com"
+        ],
+        "gateways": [
+          "istio-system/public"
+        ],
+        "http": [
+          {
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8080
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.istio.io/v1",
+      "kind": "VirtualService",
+      "metadata": {
+        "name": "tls-pass",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "tls.edge.example.com"
+        ],
+        "gateways": [
+          "istio-system/public"
+        ],
+        "tls": [
+          {
+            "match": [
+              {
+                "port": 443,
+                "sniHosts": [
+                  "tls.edge.example.com"
+                ]
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "api",
+                  "port": {
+                    "number": 8443
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }

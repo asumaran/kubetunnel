@@ -65,28 +65,44 @@ type Result struct {
 // ErrNoRoute means no VirtualService, HTTPRoute nor Ingress serves the host.
 var ErrNoRoute = errors.New("no VirtualService, HTTPRoute or Ingress serves this hostname")
 
-// kinds are tried in this order; the first kind with a matching object wins.
+// kinds are listed in this order. An exact hostname match beats a wildcard
+// one whatever the kind; between kinds of the same match quality, the
+// earlier kind wins.
 var kinds = []struct {
 	kind     string
 	resource string
 	hosts    func(json.RawMessage) []string
 	xlate    func(*translator, json.RawMessage, string)
+	// serves reports whether a matched object can answer HTTP for the host;
+	// one that cannot is skipped with a note and does not end the search.
+	serves func(json.RawMessage) (bool, string)
 }{
-	{"VirtualService", "virtualservices.networking.istio.io", vsHosts, (*translator).virtualService},
-	{"HTTPRoute", "httproutes.gateway.networking.k8s.io", httpRouteHosts, (*translator).httpRoute},
-	{"Ingress", "ingresses.networking.k8s.io", ingressHosts, (*translator).ingress},
+	{"VirtualService", "virtualservices.networking.istio.io", vsHosts, (*translator).virtualService, vsServesHTTP},
+	{"HTTPRoute", "httproutes.gateway.networking.k8s.io", httpRouteHosts, (*translator).httpRoute, nil},
+	{"Ingress", "ingresses.networking.k8s.io", ingressHosts, (*translator).ingress, nil},
 }
 
 // Find looks for the route object serving host and translates it. A
 // resource type the cluster does not serve is skipped; any other kubectl
 // error (auth, RBAC, network) is returned as is, never read as "not found".
+//
+// The search stops at the first kind with an exact hostname match; a kind
+// that matches only through a wildcard ("*.example.com") is kept as a
+// fallback and used only when no later kind lists the host exactly. Objects
+// that cannot serve HTTP (a VirtualService with only tcp or tls routes) are
+// skipped with a note.
 func Find(ctx context.Context, k Kubectl, opts Options, host string) (*Result, error) {
 	host = dnsname.Normalize(host)
 	if opts.Context == "" {
 		return nil, fmt.Errorf("no kube context given")
 	}
 	res := &Result{Routes: []Route{}, Backends: []Backend{}, Manual: []Manual{}, Notes: []string{}}
-	for _, kd := range kinds {
+	type candidate struct {
+		idx     int
+		matched []json.RawMessage
+	}
+	var wild *candidate
+	for i, kd := range kinds {
 		items, err := list(ctx, k, opts, kd.resource)
 		if err != nil {
 			if isMissingResourceType(err) {
@@ -95,45 +111,85 @@ func Find(ctx context.Context, k Kubectl, opts Options, host string) (*Result, e
 			}
 			return nil, err
 		}
-		matched := matchHost(items, host, kd.hosts)
-		if len(matched) == 0 {
+		exact, wildcard := matchHost(items, host, kd.hosts)
+		exact = keepServing(res, kd.kind, kd.serves, exact)
+		wildcard = keepServing(res, kd.kind, kd.serves, wildcard)
+		if len(exact) > 0 {
+			if wild != nil {
+				noteSkippedWildcard(res, kinds[wild.idx].kind, wild.matched, kd.kind)
+			}
+			return translate(ctx, k, opts, res, i, exact, host)
+		}
+		if len(wildcard) > 0 && wild == nil {
+			wild = &candidate{idx: i, matched: wildcard}
+		}
+	}
+	if wild != nil {
+		return translate(ctx, k, opts, res, wild.idx, wild.matched, host)
+	}
+	return res, ErrNoRoute
+}
+
+// keepServing drops the objects that cannot serve HTTP, with a note each.
+func keepServing(res *Result, kind string, serves func(json.RawMessage) (bool, string), items []json.RawMessage) []json.RawMessage {
+	if serves == nil {
+		return items
+	}
+	var out []json.RawMessage
+	for _, raw := range items {
+		if ok, why := serves(raw); !ok {
+			m := metaOf(raw)
+			res.Notes = append(res.Notes, fmt.Sprintf("%s %s/%s skipped: %s", kind, m.Namespace, m.Name, why))
 			continue
 		}
+		out = append(out, raw)
+	}
+	return out
+}
+
+func noteSkippedWildcard(res *Result, kind string, matched []json.RawMessage, winner string) {
+	for _, raw := range matched {
+		m := metaOf(raw)
+		res.Notes = append(res.Notes, fmt.Sprintf("%s %s/%s matches only by wildcard; the %s that lists the hostname exactly wins", kind, m.Namespace, m.Name, winner))
+	}
+}
+
+// translate turns the matched objects of kinds[idx] into backends.
+func translate(ctx context.Context, k Kubectl, opts Options, res *Result, idx int, matched []json.RawMessage, host string) (*Result, error) {
+	kd := kinds[idx]
+	for _, raw := range matched {
+		m := metaOf(raw)
+		res.Routes = append(res.Routes, Route{Kind: kd.kind, Namespace: m.Namespace, Name: m.Name})
+	}
+	tr := &translator{ctx: ctx, k: k, opts: opts, res: res, kind: kd.kind, svcs: map[string]*svcLookup{}, noted: map[string]bool{}}
+	var prefixSets [][]string
+	manualBefore := len(res.Manual)
+	for _, raw := range matched {
+		tr.covered = nil
+		kd.xlate(tr, raw, host)
+		prefixSets = append(prefixSets, tr.covered)
+	}
+	// Istio merges the VirtualServices of one host in no fixed order:
+	// that only matters when a path of one is covered by a path of
+	// another. Gateway API and Ingress resolve by longest prefix, and
+	// add() already reports two backends for one prefix.
+	if kd.kind == "VirtualService" && len(matched) > 1 && overlap(prefixSets) {
+		// The overlap is the decision to make; per-route conflicts it
+		// causes would only repeat it.
+		res.Manual = res.Manual[:manualBefore]
 		for _, raw := range matched {
 			m := metaOf(raw)
-			res.Routes = append(res.Routes, Route{Kind: kd.kind, Namespace: m.Namespace, Name: m.Name})
-		}
-		tr := &translator{ctx: ctx, k: k, opts: opts, res: res, kind: kd.kind, svcs: map[string]*svcLookup{}}
-		var prefixSets [][]string
-		manualBefore := len(res.Manual)
-		for _, raw := range matched {
-			tr.covered = nil
-			kd.xlate(tr, raw, host)
-			prefixSets = append(prefixSets, tr.covered)
-		}
-		// Istio merges the VirtualServices of one host in no fixed order:
-		// that only matters when a path of one is covered by a path of
-		// another. Gateway API and Ingress resolve by longest prefix, and
-		// add() already reports two backends for one prefix.
-		if kd.kind == "VirtualService" && len(matched) > 1 && overlap(prefixSets) {
-			// The overlap is the decision to make; per-route conflicts it
-			// causes would only repeat it.
-			res.Manual = res.Manual[:manualBefore]
-			for _, raw := range matched {
-				m := metaOf(raw)
-				res.Manual = append(res.Manual, Manual{
-					Reason: fmt.Sprintf("%d VirtualServices serve %s with overlapping paths; Istio merges them in no fixed order", len(matched), host),
-					Kind:   kd.kind, Namespace: m.Namespace, Name: m.Name, Object: trim(raw),
-				})
-			}
-			return res, nil
-		}
-		if err := tr.resolveServices(); err != nil {
-			return res, err
+			res.Manual = append(res.Manual, Manual{
+				Reason: fmt.Sprintf("%d VirtualServices serve %s with overlapping paths; Istio merges them in no fixed order", len(matched), host),
+				Kind:   kd.kind, Namespace: m.Namespace, Name: m.Name, Object: trim(raw),
+			})
 		}
 		return res, nil
 	}
-	return res, ErrNoRoute
+	if err := tr.resolveServices(); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 func list(ctx context.Context, k Kubectl, opts Options, resource string) ([]json.RawMessage, error) {
@@ -156,10 +212,9 @@ func list(ctx context.Context, k Kubectl, opts Options, resource string) ([]json
 	return l.Items, nil
 }
 
-// matchHost keeps the objects that list host exactly; when none does, those
-// whose wildcard ("*.example.com") covers it.
-func matchHost(items []json.RawMessage, host string, hostsOf func(json.RawMessage) []string) []json.RawMessage {
-	var exact, wild []json.RawMessage
+// matchHost splits the objects that list host exactly from those that only
+// cover it through a wildcard ("*.example.com").
+func matchHost(items []json.RawMessage, host string, hostsOf func(json.RawMessage) []string) (exact, wild []json.RawMessage) {
 	for _, raw := range items {
 		e, w := false, false
 		for _, h := range hostsOf(raw) {
@@ -177,10 +232,7 @@ func matchHost(items []json.RawMessage, host string, hostsOf func(json.RawMessag
 			wild = append(wild, raw)
 		}
 	}
-	if len(exact) > 0 {
-		return exact
-	}
-	return wild
+	return exact, wild
 }
 
 type objMeta struct {
@@ -260,6 +312,8 @@ type translator struct {
 	raw  json.RawMessage
 	todo []pending
 	svcs map[string]*svcLookup
+	// noted dedupes notes that would repeat per backend.
+	noted map[string]bool
 	// covered are the raw path prefixes the last VirtualService routes.
 	covered []string
 }
@@ -334,9 +388,10 @@ func (t *translator) resolveServices() error {
 		}
 		var svc struct {
 			Spec struct {
-				Type     string            `json:"type"`
-				Selector map[string]string `json:"selector"`
-				Ports    []struct {
+				Type      string            `json:"type"`
+				ClusterIP string            `json:"clusterIP"`
+				Selector  map[string]string `json:"selector"`
+				Ports     []struct {
 					Name string `json:"name"`
 					Port int    `json:"port"`
 				} `json:"ports"`
@@ -349,6 +404,13 @@ func (t *translator) resolveServices() error {
 		if svc.Spec.Type == "ExternalName" || len(svc.Spec.Selector) == 0 {
 			svcManual(fmt.Sprintf("Service %s/%s has no selector (port-forward needs pods behind it)", p.Namespace, p.Service))
 			continue
+		}
+		if svc.Spec.ClusterIP == "None" {
+			key := "headless:" + p.Namespace + "/" + p.Service
+			if !t.noted[key] {
+				t.noted[key] = true
+				t.note("Service %s/%s is a headless Service: port-forward picks one of its pods", p.Namespace, p.Service)
+			}
 		}
 		port := 0
 		switch {

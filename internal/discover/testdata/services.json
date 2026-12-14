@@ -5,5 +5,6 @@
   "web/headless": {"kind": "Service", "metadata": {"name": "headless", "namespace": "web"}, "spec": {"clusterIP": "None", "ports": [{"port": 80}]}},
   "web/contentful": {"kind": "Service", "metadata": {"name": "contentful", "namespace": "web"}, "spec": {"selector": {"app": "contentful"}, "ports": [{"port": 80}]}},
   "cdn/static": {"kind": "Service", "metadata": {"name": "static", "namespace": "cdn"}, "spec": {"selector": {"app": "static"}, "ports": [{"port": 80}]}},
-  "cdn/stores": {"kind": "Service", "metadata": {"name": "stores", "namespace": "cdn"}, "spec": {"selector": {"app": "stores"}, "ports": [{"port": 8080}]}}
+  "cdn/stores": {"kind": "Service", "metadata": {"name": "stores", "namespace": "cdn"}, "spec": {"selector": {"app": "stores"}, "ports": [{"port": 8080}]}},
+  "shop/app-exposer": {"kind": "Service", "metadata": {"name": "app-exposer", "namespace": "shop"}, "spec": {"clusterIP": "None", "selector": {"app": "app"}, "ports": [{"name": "http", "port": 80, "targetPort": 3000}]}}
 }

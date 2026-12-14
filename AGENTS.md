@@ -173,8 +173,14 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
    serve is skipped (a `notes` line), any other kubectl error (auth, RBAC,
    network, also when reading a Service) stops with exit 1. VirtualServices
    bound only to `mesh` (or with no `gateways`, Istio's mesh default) are
-   ignored. Several VirtualServices for one host are merged
-   when their paths do not overlap. `--service/--port` skip discovery.
+   ignored, and so are VirtualServices with only `tcp` or `tls` routes (a
+   `notes` line each). An object that lists the hostname exactly beats one
+   that covers it through a wildcard (`*.example.com`), whatever the kind;
+   between equal matches the earlier kind wins, and a wildcard object passed
+   over gets a `notes` line. Several VirtualServices for one host are merged
+   when their paths do not overlap. A headless backend Service
+   (`clusterIP: None`) with a selector is a valid target: port-forward picks
+   one of its pods, and `notes` says so. `--service/--port` skip discovery.
 4. Translation: one tunnel per path prefix (prefix `/` is the catch-all), a
    prefix rewrite to `/` becomes `strip_prefix`, named or omitted ports are
    read from the Service. A regex path that is a literal followed by `.*`
@@ -264,7 +270,9 @@ Then read the matching object (`kubectl get <kind> <name> -n <ns> -o yaml`) and
 take the backend Service and port. Watch for:
 
 - A headless "exposer" Service with no selector: follow its endpoints or the
-  Deployment it fronts and target the real Service instead.
+  Deployment it fronts and target the real Service instead. A headless Service
+  that has a selector is fine as is: port-forward picks one of its pods, the
+  same pods the app's own Service selects when the selectors agree.
 - One host fanned out to several Services by path (`/api` to one, `/` to
   another): one tunnel per path with `path_prefix`, same `hostname`. The
   longest prefix wins and a tunnel without prefix is the catch-all.
