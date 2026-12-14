@@ -185,10 +185,11 @@ func (t *tunnelRunner) runOnce(ctx context.Context) {
 	readyCh := make(chan struct{}, 1)
 	go t.drainStdout(stdout, readyCh)
 	var authFailed atomic.Bool
+	var stderrErr atomic.Pointer[string]
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
-		t.drainStderr(stderr, &authFailed)
+		t.drainStderr(stderr, &authFailed, &stderrErr)
 	}()
 	// readyAt is when this run became Running; zero if it never did.
 	var readyAt time.Time
@@ -298,6 +299,20 @@ waitLoop:
 	}
 	t.mu.Unlock()
 
+	// Keep kubectl's own error next to the exit status, so status shows
+	// why it failed (e.g. `services "x" not found`) and not only the code.
+	select {
+	case <-stderrDone:
+	case <-time.After(time.Second):
+	}
+	if line := stderrErr.Load(); line != nil {
+		t.mu.Lock()
+		if t.lastError != "" && !strings.Contains(t.lastError, *line) {
+			t.lastError += ": " + *line
+		}
+		t.mu.Unlock()
+	}
+
 	if readyAt.IsZero() && t.gate != nil {
 		// kubectl closes stderr on exit; give the reader a moment to see the
 		// last lines before deciding why the run failed.
@@ -352,7 +367,7 @@ func (t *tunnelRunner) drainStdout(r io.Reader, readyCh chan struct{}) {
 	}
 }
 
-func (t *tunnelRunner) drainStderr(r io.Reader, authFailed *atomic.Bool) {
+func (t *tunnelRunner) drainStderr(r io.Reader, authFailed *atomic.Bool, lastErr *atomic.Pointer[string]) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
 	for scanner.Scan() {
@@ -361,7 +376,22 @@ func (t *tunnelRunner) drainStderr(r io.Reader, authFailed *atomic.Bool) {
 		if isAuthFailure(line) {
 			authFailed.Store(true)
 		}
+		if isKubectlError(line) {
+			l := strings.TrimSpace(line)
+			if len(l) > 300 {
+				l = l[:300]
+			}
+			lastErr.Store(&l)
+		}
 	}
+}
+
+// isKubectlError picks the stderr lines worth surfacing in a tunnel's
+// last_error, such as `Error from server (NotFound): services "x" not found`.
+func isKubectlError(line string) bool {
+	l := strings.TrimSpace(line)
+	return strings.HasPrefix(l, "Error from server") || strings.HasPrefix(l, "error:") ||
+		strings.HasPrefix(l, "Unable to connect to the server")
 }
 
 // awaitAuth holds the tunnel while the credentials of its kube context are

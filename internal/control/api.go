@@ -92,7 +92,8 @@ type InfoResponse struct {
 	Socket     string        `json:"socket"`
 }
 
-// AllowlistInfo is the state of the suffix allowlist as last loaded.
+// AllowlistInfo is the state of the suffix allowlist file, read when /info
+// is served.
 type AllowlistInfo struct {
 	Valid    bool     `json:"valid"`
 	Suffixes []string `json:"suffixes"`

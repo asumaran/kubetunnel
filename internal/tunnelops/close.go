@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/asumaran/kubetunnel/internal/config"
 	"github.com/asumaran/kubetunnel/internal/control"
@@ -127,6 +128,23 @@ func Close(ctx context.Context, deps Deps, opts CloseOptions) *CloseResult {
 			r.Action = ActionNotOpen
 			return r
 		}
+		// Hosts that keep tunnels elsewhere: say so (they stay served).
+		defer func() {
+			if r.Error != "" {
+				return
+			}
+			for h := range hosts {
+				for _, t := range tunnelsFor(cfg, h) {
+					if t.Source != path && filepath.Dir(t.Source) != dir {
+						r.Kept = append(r.Kept, Kept{Name: t.Name, Source: t.Source,
+							Reason: "comes from the main config; close never edits it, remove the block by hand"})
+					}
+				}
+			}
+			if len(r.Kept) > 0 && r.Action == ActionClosed {
+				r.Action, r.ExitCode = ActionPartial, ExitNotReady
+			}
+		}()
 		for _, t := range tunnels {
 			r.Removed = append(r.Removed, Removed{Name: t.Name, Hostname: dnsname.Normalize(t.Hostname), File: path})
 			hosts[dnsname.Normalize(t.Hostname)] = true
@@ -169,14 +187,34 @@ func Close(ctx context.Context, deps Deps, opts CloseOptions) *CloseResult {
 				r.ExitCode = ExitNotReady
 				return r
 			}
+			// Nothing to remove; a line left by an earlier close may remain.
 			r.Action = ActionNotOpen
+			e := doctor.ReadHostsEntry(deps.ReadFile, info.HostsFile, r.Host)
+			c := HostCheck{Hostname: r.Host, State: e.State, Present: e.State != "none"}
+			switch {
+			case e.Error != "":
+				c.State, c.Reason = "unknown", "could not read "+info.HostsFile+": "+e.Error
+			case c.Present:
+				c.Reason = "no tunnel serves it but the hosts file still maps it (`tunnelctl reload` removes it when allowed, otherwise sudo tunnelctl install)"
+			}
+			r.Hosts = append(r.Hosts, c)
+			if c.Present || e.Error != "" {
+				r.Action, r.ExitCode = ActionPartial, ExitNotReady
+			}
 			return r
 		}
 	}
 
 	undo := func() {
+		var failed []string
 		for _, e := range edits {
-			_ = restore(e.path, e.prev)
+			if err := restore(e.path, e.prev); err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", e.path, err))
+			}
+		}
+		r.Removed, r.DeletedFiles, r.EditedFiles = []Removed{}, []string{}, []string{}
+		if len(failed) > 0 {
+			r.Next = append(r.Next, "restore by hand, the rollback failed for: "+strings.Join(failed, "; "))
 		}
 	}
 	for _, e := range edits {
@@ -230,7 +268,7 @@ func Close(ctx context.Context, deps Deps, opts CloseOptions) *CloseResult {
 		c := HostCheck{Hostname: h, State: e.State, Present: e.State != "none"}
 		switch {
 		case e.Error != "":
-			c.Reason = "could not read " + info.HostsFile + ": " + e.Error
+			c.State, c.Reason = "unknown", "could not read "+info.HostsFile+": "+e.Error
 		case e.State == "outside_block":
 			c.Reason = "the line is outside the kubetunnel block; remove it by hand"
 		case e.State == "in_block" && stale[h]:

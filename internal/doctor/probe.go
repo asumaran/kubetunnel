@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -62,7 +61,6 @@ func HTTPProbe(ctx context.Context, rawURL, dialAddr string) (p Probe) {
 		return p
 	}
 	host := u.Hostname()
-	verifyErr := "not checked"
 	dialer := &net.Dialer{Timeout: probeTimeout}
 	tr := &http.Transport{
 		Proxy: nil, // probe the route itself, never an HTTP proxy
@@ -74,11 +72,7 @@ func HTTPProbe(ctx context.Context, rawURL, dialAddr string) (p Probe) {
 		},
 		TLSClientConfig: &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: true, // verified below, reported, never fatal
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				verifyErr = verifyChain(cs, host)
-				return nil
-			},
+			InsecureSkipVerify: true, // verified from resp.TLS below, reported, never fatal
 		},
 		TLSHandshakeTimeout:   probeTimeout,
 		ResponseHeaderTimeout: probeTimeout,
@@ -107,17 +101,19 @@ func HTTPProbe(ctx context.Context, rawURL, dialAddr string) (p Probe) {
 	}
 	req.Header.Set("User-Agent", "tunnelctl-doctor")
 	resp, err := client.Do(req)
-	if verifyErr == "" {
-		p.TLSVerified = true
-	} else if verifyErr != "not checked" {
-		p.TLSError = verifyErr
-	}
 	if err != nil {
 		p.Error = err.Error()
 		return p
 	}
 	defer resp.Body.Close()
 	p.Status = resp.StatusCode
+	if resp.TLS != nil {
+		if verr := verifyChain(*resp.TLS, host); verr == "" {
+			p.TLSVerified = true
+		} else {
+			p.TLSError = verr
+		}
+	}
 	p.Server = resp.Header.Get("Server")
 	p.Via = resp.Header.Get("Via")
 	p.Location = resp.Header.Get("Location")
@@ -165,28 +161,6 @@ func LookupSystem(ctx context.Context, host string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	return net.DefaultResolver.LookupHost(ctx, host)
-}
-
-// PublicLookup returns a lookup through the DNS server at addr (host:port),
-// skipping the hosts file and the system's resolvers.
-func PublicLookup(addr string) func(context.Context, string) ([]string, error) {
-	r := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: lookupTimeout}
-			return d.DialContext(ctx, "udp", addr)
-		},
-	}
-	return func(ctx context.Context, host string) ([]string, error) {
-		ctx, cancel := context.WithTimeout(ctx, lookupTimeout)
-		defer cancel()
-		addrs, err := r.LookupHost(ctx, host)
-		var de *net.DNSError
-		if errors.As(err, &de) {
-			de.Server = addr // the dialer overrides the system's server
-		}
-		return addrs, err
-	}
 }
 
 // VPN is a network service from `scutil --nc list`.

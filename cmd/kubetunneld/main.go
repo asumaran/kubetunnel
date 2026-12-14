@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -110,6 +111,12 @@ func main() {
 	if *configPath == "" {
 		fmt.Fprintln(os.Stderr, "--config is required")
 		os.Exit(2)
+	}
+	// /info advertises these paths to tunnelctl, which runs elsewhere.
+	for _, p := range []*string{configPath, hostsFile, allowFile} {
+		if abs, err := filepath.Abs(*p); err == nil {
+			*p = abs
+		}
 	}
 
 	cfg, err := config.Load(*configPath)

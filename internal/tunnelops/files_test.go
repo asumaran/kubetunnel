@@ -103,3 +103,18 @@ func TestLockDirSerializes(t *testing.T) {
 		t.Fatal("second lock acquired while the first was held")
 	}
 }
+
+func TestDefaultGroupFitsValidGroup(t *testing.T) {
+	short := "a.example.test"
+	if DefaultGroup(short) != "a-example-test" {
+		t.Fatal(DefaultGroup(short))
+	}
+	long := "feature-some-really-long-branch-name-for-testing.shop.private.branches.k8s.example.test"
+	g := DefaultGroup(long)
+	if err := ValidGroup(g); err != nil || len(g) > 63 || DefaultGroup(long) != g {
+		t.Fatalf("DefaultGroup(long) = %q (%d): %v", g, len(g), err)
+	}
+	if g == DefaultGroup(long+"x") {
+		t.Fatal("different hosts share a shortened group")
+	}
+}

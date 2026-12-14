@@ -377,3 +377,28 @@ func TestSupervisorResumeAuthAndNotices(t *testing.T) {
 	default:
 	}
 }
+
+// A kubectl that dies with a server error leaves that error in last_error,
+// which is what `tunnelctl doctor` reads to say the target is gone.
+func TestLastErrorKeepsKubectlStderr(t *testing.T) {
+	logger := newTestLogger(t)
+	s := New(logger, fakeExecer{script: `echo 'Error from server (NotFound): services "fake" not found' >&2; exit 1`})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx, testConfig("foo")); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := s.StatusFor("foo"); strings.Contains(st.LastError, `services "fake" not found`) {
+			if !strings.HasPrefix(st.LastError, "kubectl exited") {
+				t.Fatalf("last_error = %q", st.LastError)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st, _ := s.StatusFor("foo")
+	t.Fatalf("last_error never carried kubectl's error: %q", st.LastError)
+}

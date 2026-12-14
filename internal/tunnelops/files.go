@@ -2,6 +2,8 @@ package tunnelops
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -51,6 +53,17 @@ func Slug(s string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "-")
+}
+
+// DefaultGroup is the group open uses when none is given: the hostname with
+// dashes, shortened with a hash suffix when it would not pass ValidGroup.
+func DefaultGroup(host string) string {
+	g := Slug(host)
+	if len(g) <= 63 {
+		return g
+	}
+	sum := sha256.Sum256([]byte(host))
+	return strings.TrimRight(g[:54], "-") + "-" + hex.EncodeToString(sum[:])[:8]
 }
 
 func groupPath(dir, group string) string { return filepath.Join(dir, group+".yaml") }

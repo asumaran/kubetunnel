@@ -102,6 +102,22 @@
         {"name": "regex-rewrite", "match": [{"uri": {"prefix": "/v1"}}], "rewrite": {"uriRegexRewrite": {"match": "^/v1(.*)$", "rewrite": "\\1"}}, "route": [{"destination": {"host": "api"}}]},
         {"name": "authority", "match": [{"uri": {"prefix": "/v2"}}], "rewrite": {"authority": "api.web.svc.cluster.local"}, "route": [{"destination": {"host": "api"}}]}
       ]}
+    },
+    {
+      "apiVersion": "networking.istio.io/v1beta1",
+      "kind": "VirtualService",
+      "metadata": {"name": "mesh-only", "namespace": "web"},
+      "spec": {"hosts": ["mesh.example.test"], "gateways": ["mesh"], "http": [{"route": [{"destination": {"host": "api"}}]}]}
+    },
+    {
+      "apiVersion": "networking.istio.io/v1beta1",
+      "kind": "VirtualService",
+      "metadata": {"name": "edges", "namespace": "web"},
+      "spec": {"hosts": ["edges.example.test"], "gateways": ["istio-system/public", "mesh"], "http": [
+        {"name": "api", "match": [{"uri": {"prefix": "/api"}}], "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]},
+        {"name": "apidocs", "match": [{"uri": {"prefix": "/apidocs"}}], "route": [{"destination": {"host": "frontend"}}]},
+        {"name": "mesh-rule", "match": [{"uri": {"prefix": "/internal"}, "gateways": ["mesh"]}], "route": [{"destination": {"host": "api", "port": {"number": 8080}}}]}
+      ]}
     }
   ]
 }

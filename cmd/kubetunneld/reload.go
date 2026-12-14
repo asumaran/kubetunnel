@@ -213,11 +213,16 @@ func (d *daemon) reloadCmd() string {
 
 const defaultSocket = "/var/run/kubetunnel.sock"
 
-// Info returns the daemon's effective paths and allowlist state.
+// Info returns the daemon's effective paths and the allowlist as it is on
+// disk right now (judged with the daemon's own euid).
 func (d *daemon) Info() control.InfoResponse {
 	d.mu.RLock()
-	cfg, al := d.cfg, d.allow
+	cfg := d.cfg
 	d.mu.RUnlock()
+	// Read the allowlist now, not as of the last reload: `tunnelctl open`
+	// checks it right after `sudo tunnelctl allow-suffix` and reloads only
+	// when the host is allowed.
+	al := allowlist.Load(d.allowFile)
 	info := control.InfoResponse{
 		ConfigPath: d.configPath,
 		HostsFile:  d.hostsFile,

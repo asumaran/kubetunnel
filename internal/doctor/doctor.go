@@ -405,7 +405,12 @@ func frontError(p *Probe) string {
 func decide(r *Report, cli CLI) {
 	set := func(v, reason string, next ...string) {
 		r.Verdict, r.Reason = v, reason
-		r.Next = append([]string{}, next...)
+		r.Next = []string{}
+		for _, n := range next {
+			if n != "" { // e.g. no safe suffix to suggest
+				r.Next = append(r.Next, n)
+			}
+		}
 	}
 	if !r.Daemon.Reachable {
 		set(DaemonDown, "the kubetunnel daemon does not answer on "+r.Daemon.Socket+": "+r.Daemon.Error,

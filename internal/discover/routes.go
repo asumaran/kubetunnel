@@ -10,8 +10,9 @@ import (
 
 type vsObject struct {
 	Spec struct {
-		Hosts []string `json:"hosts"`
-		HTTP  []vsHTTP `json:"http"`
+		Hosts    []string `json:"hosts"`
+		Gateways []string `json:"gateways"`
+		HTTP     []vsHTTP `json:"http"`
 	} `json:"spec"`
 }
 
@@ -48,9 +49,23 @@ type stringMatch struct {
 	Regex  *string `json:"regex"`
 }
 
+// vsHosts returns the hosts a VirtualService serves from outside the mesh.
+// One bound only to the mesh (`gateways: [mesh]`) never sees a request for
+// the public hostname, so it does not count.
 func vsHosts(raw json.RawMessage) []string {
 	var o vsObject
 	_ = json.Unmarshal(raw, &o)
+	if len(o.Spec.Gateways) > 0 {
+		public := false
+		for _, g := range o.Spec.Gateways {
+			if g != "mesh" {
+				public = true
+			}
+		}
+		if !public {
+			return nil
+		}
+	}
 	return o.Spec.Hosts
 }
 
@@ -108,7 +123,9 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 			prefixes = []string{""}
 		}
 		for _, m := range h.Match {
-			if extra := keysBeyond(m, "uri", "name", "gateways", "port", "ignoreUriCase"); len(extra) > 0 {
+			// gateways and port restrict which traffic the rule sees;
+			// kubetunnel cannot tell, so they are a decision too.
+			if extra := keysBeyond(m, "uri", "name", "ignoreUriCase"); len(extra) > 0 {
 				bad = "the route matches on " + strings.Join(extra, ", ")
 				break
 			}
@@ -159,9 +176,17 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 			continue
 		}
 		for _, p := range prefixes {
-			if shadowed(covered, p) {
+			switch shadowed(covered, p) {
+			case shadowFull:
 				t.note("%s %s/%s %s: path %q is never reached (an earlier route covers it)", t.kind, t.meta.Namespace, t.meta.Name, rule, displayPrefix(p))
 				continue
+			case shadowString:
+				t.manual(rule, fmt.Sprintf("path %q is taken by an earlier, shorter prefix in Istio (plain string match), but kubetunnel matches whole path segments", displayPrefix(p)))
+				continue
+			}
+			if p != "" && p != "/" && !strings.HasSuffix(p, "/") {
+				t.note("%s %s/%s %s: Istio prefix %q also matches %s<more> (e.g. %sx); kubetunnel matches %s and %s/... only",
+					t.kind, t.meta.Namespace, t.meta.Name, rule, p, p, p, p, p)
 			}
 			strip, err := stripFor(p, rewriteURI(h))
 			if err != "" {
@@ -185,15 +210,33 @@ func rewriteURI(h vsHTTP) string {
 	return h.Rewrite.URI
 }
 
-// shadowed reports whether an earlier Istio prefix (plain string prefix
-// match, as Istio does) already takes every request for p.
-func shadowed(covered []string, p string) bool {
+type shadow int
+
+const (
+	shadowNone shadow = iota
+	// shadowFull: an earlier prefix takes every request for p in Istio
+	// and in kubetunnel alike, so p can be dropped.
+	shadowFull
+	// shadowString: Istio's plain string match gives p's requests to an
+	// earlier prefix that kubetunnel (whole segments) would not match.
+	shadowString
+)
+
+// shadowed compares p with the prefixes of earlier routes. Istio takes the
+// first route whose prefix is a plain string prefix of the path.
+func shadowed(covered []string, p string) shadow {
+	res := shadowNone
 	for _, c := range covered {
-		if strings.HasPrefix(p, c) || c == "/" {
-			return true
+		if !strings.HasPrefix(p, c) && c != "/" {
+			continue
 		}
+		nc := normPrefix(c)
+		if nc == "" || p == c || normPrefix(p) == nc || strings.HasPrefix(p, nc+"/") {
+			return shadowFull
+		}
+		res = shadowString
 	}
-	return false
+	return res
 }
 
 // stripFor maps a prefix rewrite onto strip_prefix. Only a rewrite to "/"

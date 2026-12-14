@@ -128,7 +128,9 @@ func Find(ctx context.Context, k Kubectl, opts Options, host string) (*Result, e
 			}
 			return res, nil
 		}
-		tr.resolveServices()
+		if err := tr.resolveServices(); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 	return res, ErrNoRoute
@@ -306,7 +308,7 @@ func normPrefix(p string) string {
 
 // resolveServices reads each backend's Service: it must exist, have a
 // selector (port-forward needs pods), and expose the port asked for.
-func (t *translator) resolveServices() {
+func (t *translator) resolveServices() error {
 	for _, p := range t.todo {
 		key := p.Namespace + "/" + p.Service
 		lk, ok := t.svcs[key]
@@ -327,9 +329,8 @@ func (t *translator) resolveServices() {
 				svcManual(fmt.Sprintf("Service %s/%s (from %s) does not exist", p.Namespace, p.Service, p.rule))
 				continue
 			}
-			// Auth, RBAC or network: report it, never as "not found".
-			svcManual(fmt.Sprintf("could not read Service %s/%s: %v", p.Namespace, p.Service, lk.err))
-			continue
+			// Auth, RBAC or network: stop, never read as "not found".
+			return fmt.Errorf("read Service %s/%s: %w", p.Namespace, p.Service, lk.err)
 		}
 		var svc struct {
 			Spec struct {
@@ -382,6 +383,7 @@ func (t *translator) resolveServices() {
 		b.Port = port
 		t.res.Backends = append(t.res.Backends, b)
 	}
+	return nil
 }
 
 // keysBeyond returns the keys of obj not in allowed, sorted for stable

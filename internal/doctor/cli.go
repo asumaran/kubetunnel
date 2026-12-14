@@ -20,19 +20,40 @@ func (c CLI) cmd(args ...string) string {
 	if c.Socket != "" && c.Socket != DefaultSocket {
 		parts = append(parts, "--socket", c.Socket)
 	}
-	return strings.Join(append(parts, args...), " ")
+	return join(append(parts, args...))
 }
 
-func (c CLI) Open(rawURL string) string { return c.cmd("open", rawURL) }
-func (c CLI) Close(host string) string  { return c.cmd("close", host) }
-func (c CLI) Reload() string            { return c.cmd("reload") }
-func (c CLI) Resume() string            { return c.cmd("resume") }
-func (c CLI) Status() string            { return c.cmd("status", "--json") }
+// join builds a shell command line, single-quoting every argument that is
+// not made only of safe characters (URLs with & or ?, paths with spaces).
+func join(args []string) string {
+	out := make([]string, len(args))
+	for i, a := range args {
+		out[i] = Quote(a)
+	}
+	return strings.Join(out, " ")
+}
+
+// Quote returns s as one shell word.
+func Quote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_./:=@,+%") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// Open is `tunnelctl open <url>` plus any extra flags to repeat.
+func (c CLI) Open(rawURL string, flags ...string) string {
+	return c.cmd(append([]string{"open", rawURL}, flags...)...)
+}
+func (c CLI) Close(host string) string { return c.cmd("close", host) }
+func (c CLI) Reload() string           { return c.cmd("reload") }
+func (c CLI) Resume() string           { return c.cmd("resume") }
+func (c CLI) Status() string           { return c.cmd("status", "--json") }
 func (c CLI) Doctor(rawURL string) string {
 	return c.cmd("doctor", rawURL, "--json")
 }
 func (c CLI) Logs(tunnel string) string {
-	return c.cmd("logs", "--tail", "50", "--filter", "'tunnel:"+tunnel+"'")
+	return c.cmd("logs", "--tail", "50", "--filter", "tunnel:"+tunnel)
 }
 
 // AllowSuffix is the one sudo step that lets the daemon map host.
@@ -41,11 +62,11 @@ func (c CLI) AllowSuffix(host, allowFile string) string {
 	if s == "" {
 		return ""
 	}
-	cmd := "sudo tunnelctl allow-suffix " + s
+	args := []string{"sudo", "tunnelctl", "allow-suffix", s}
 	if allowFile != "" && allowFile != allowlist.DefaultPath {
-		cmd += " --file " + allowFile
+		args = append(args, "--file", allowFile)
 	}
-	return cmd
+	return join(args)
 }
 
 // Kickstart starts the installed daemon again; nothing is suggested for an

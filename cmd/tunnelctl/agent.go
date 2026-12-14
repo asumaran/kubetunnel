@@ -385,7 +385,7 @@ func printClose(r *tunnelops.CloseResult) {
 		fmt.Printf("  kept     %s (%s): %s\n", k.Name, k.Source, k.Reason)
 	}
 	for _, h := range r.Hosts {
-		if h.Present {
+		if h.Present || h.State == "unknown" {
 			fmt.Printf("  hosts    %s still %s: %s\n", h.Hostname, h.State, h.Reason)
 		} else {
 			fmt.Printf("  hosts    %s gone\n", h.Hostname)

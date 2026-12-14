@@ -306,3 +306,35 @@ func TestIstioHost(t *testing.T) {
 		}
 	}
 }
+
+func TestMeshOnlyVirtualServiceIsIgnored(t *testing.T) {
+	_, err := Find(context.Background(), newFake(t), Options{Context: "ctx"}, "mesh.example.test")
+	if !errors.Is(err, ErrNoRoute) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPrefixBoundariesAndGatewayMatches(t *testing.T) {
+	res := find(t, newFake(t), "edges.example.test")
+	reasons := strings.Join(manualReasons(res), "\n")
+	for _, want := range []string{
+		`(apidocs): path "/apidocs" is taken by an earlier, shorter prefix in Istio`,
+		"(mesh-rule): the route matches on gateways",
+	} {
+		if !strings.Contains(reasons, want) {
+			t.Errorf("missing %q in:\n%s", want, reasons)
+		}
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), `Istio prefix "/api" also matches`) {
+		t.Errorf("notes = %v", res.Notes)
+	}
+}
+
+func TestServiceReadErrorStopsDiscovery(t *testing.T) {
+	k := newFake(t)
+	k.errs["service"] = `Error from server (Forbidden): services "frontend" is forbidden`
+	_, err := Find(context.Background(), k, Options{Context: "ctx"}, "shop.example.test")
+	if err == nil || errors.Is(err, ErrNoRoute) || !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("err = %v", err)
+	}
+}

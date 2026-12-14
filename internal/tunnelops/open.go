@@ -103,6 +103,24 @@ type OpenOptions struct {
 	ConfigPath string
 }
 
+// Flags returns the options to repeat on a retry of the same open.
+func (o OpenOptions) Flags() []string {
+	var f []string
+	add := func(name, v string) {
+		if v != "" {
+			f = append(f, "--"+name, v)
+		}
+	}
+	add("group", o.Group)
+	add("context", o.Context)
+	add("namespace", o.Namespace)
+	add("service", o.Service)
+	if o.Port != 0 {
+		f = append(f, "--port", fmt.Sprint(o.Port))
+	}
+	return f
+}
+
 // Deps are open's and close's view of the world.
 type Deps struct {
 	Daemon Daemon
@@ -178,6 +196,9 @@ func Open(ctx context.Context, deps Deps, opts OpenOptions) *OpenResult {
 	if opts.Service != "" && (opts.Namespace == "" || opts.Port == 0) {
 		return r.fail(ExitError, "--service needs --namespace and --port")
 	}
+	if opts.Port != 0 && opts.Service == "" {
+		return r.fail(ExitError, "--port only applies with --service")
+	}
 	if opts.Port < 0 || opts.Port > 65535 {
 		return r.fail(ExitError, "--port must be in 1..65535")
 	}
@@ -230,12 +251,17 @@ func Open(ctx context.Context, deps Deps, opts OpenOptions) *OpenResult {
 		r.Action = ActionSuffixNotAllowed
 		r.Verdict = doctor.SuffixNotAllowed
 		if r.Fix != "" {
-			r.Next = append(r.Next, r.Fix+" && "+deps.CLI.Open(rawURL))
+			r.Next = append(r.Next, r.Fix+" && "+deps.CLI.Open(rawURL, opts.Flags()...))
 		}
 		return r.fail(ExitSuffixNotAllowed, "%s is not under a suffix in the allowlist %s: the daemon could not map it in the hosts file", host, allowFile)
 	}
 
 	// Kube context.
+	if opts.Context == "" {
+		if err := cfg.ValidateDiscovery(); err != nil {
+			return r.fail(ExitError, "fix the discovery: rules in %s (or pass --context): %v", configPath, err)
+		}
+	}
 	switch {
 	case opts.Context != "":
 		r.KubeContext, r.ContextSource = opts.Context, "flag"
@@ -277,7 +303,7 @@ func Open(ctx context.Context, deps Deps, opts OpenOptions) *OpenResult {
 
 	r.Group = opts.Group
 	if r.Group == "" {
-		r.Group = Slug(host)
+		r.Group = DefaultGroup(host)
 	}
 	r.File = groupPath(tunnelsDir, r.Group)
 
@@ -325,13 +351,18 @@ func Open(ctx context.Context, deps Deps, opts OpenOptions) *OpenResult {
 		return r.fail(ExitError, "write %s: %v", r.File, err)
 	}
 	if _, err := config.Load(configPath); err != nil {
-		_ = restore(r.File, prevBytes)
-		return r.fail(ExitError, "the new tunnels do not validate (file restored): %v", err)
+		return r.fail(ExitError, "the new tunnels do not validate (%s): %v", restoreNote(r.File, prevBytes), err)
 	}
 	reload, err := deps.Daemon.Reload()
 	if err != nil {
-		_ = restore(r.File, prevBytes)
-		return r.fail(ExitError, "reload failed (file restored): %v", err)
+		note := restoreNote(r.File, prevBytes)
+		// The daemon may have applied the file before failing (or before a
+		// timeout): reload again so it follows the restored state.
+		if _, rerr := deps.Daemon.Reload(); rerr != nil {
+			note += "; the compensating reload failed too: " + rerr.Error()
+			r.Next = append(r.Next, deps.CLI.Status(), deps.CLI.Reload())
+		}
+		return r.fail(ExitError, "reload failed (%s): %v", note, err)
 	}
 	r.Reload = reload
 	r.Action = ActionOpened
@@ -441,6 +472,14 @@ func PortFree(port int) bool {
 	return true
 }
 
+// restoreNote puts path back and says how that went.
+func restoreNote(path string, prev []byte) string {
+	if err := restore(path, prev); err != nil {
+		return "restoring " + path + " FAILED, fix it by hand: " + err.Error()
+	}
+	return "file restored"
+}
+
 // verify waits for the tunnels to run, then asks doctor.
 func verify(ctx context.Context, deps Deps, opts OpenOptions, r *OpenResult, want []string) *OpenResult {
 	r.States = waitRunning(ctx, deps, opts.Wait, want)
@@ -456,6 +495,15 @@ func verify(ctx context.Context, deps Deps, opts OpenOptions, r *OpenResult, wan
 	r.Next = append(r.Next, rep.Next...)
 	if rep.Verdict != doctor.TunneledOK {
 		r.ExitCode = ExitNotReady
+	}
+	// Every tunnel of the host must run, not only the one doctor's probe hit.
+	for _, s := range r.States {
+		if s.State != string(supervisor.StateRunning) {
+			r.ExitCode = ExitNotReady
+			if r.Verdict == doctor.TunneledOK {
+				r.Verdict = doctor.TunnelNotReady
+			}
+		}
 	}
 	return r
 }

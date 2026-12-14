@@ -202,16 +202,32 @@ func TestOpenAndCloseEndToEnd(t *testing.T) {
 
 func TestOpenSuffixNotAllowed(t *testing.T) {
 	a := newAgentEnv(t)
-	r := a.open(t, tunnelops.OpenOptions{URL: "https://x.other.test/"})
+	opts := tunnelops.OpenOptions{URL: "https://x.other.test/", Namespace: "web", Service: "frontend", Port: 80, Group: "g"}
+	r := a.open(t, opts)
 	if r.ExitCode != tunnelops.ExitSuffixNotAllowed || r.Verdict != doctor.SuffixNotAllowed {
 		t.Fatalf("open = %+v", r)
 	}
 	wantFix := "sudo tunnelctl allow-suffix .other.test --file " + a.allowFile
-	if r.Fix != wantFix || !strings.HasPrefix(r.Next[0], wantFix+" && tunnelctl --socket "+a.sock+" open https://x.other.test/") {
-		t.Fatalf("fix = %q next = %q", r.Fix, r.Next)
+	wantNext := wantFix + " && tunnelctl --socket " + a.sock +
+		" open https://x.other.test/ --group g --context ctx --namespace web --service frontend --port 80"
+	if r.Fix != wantFix || len(r.Next) != 1 || r.Next[0] != wantNext {
+		t.Fatalf("fix = %q\nnext = %q\nwant %q", r.Fix, r.Next, wantNext)
 	}
 	if _, err := os.Stat(filepath.Join(a.dir, "tunnels.d")); !os.IsNotExist(err) {
 		t.Fatal("tunnels.d written for a disallowed host")
+	}
+
+	// Follow the advice: allow the suffix (what the sudo command writes),
+	// then the same open succeeds with no reload in between.
+	if err := os.WriteFile(a.allowFile, []byte(".example.test\n.other.test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = a.open(t, opts)
+	if r.ExitCode != 0 || r.Action != tunnelops.ActionOpened || r.Verdict != doctor.TunneledOK {
+		t.Fatalf("open after allow-suffix = %+v (%s)", r, r.Error)
+	}
+	if !strings.Contains(a.hosts(t), "127.0.0.1\tx.other.test\n") {
+		t.Fatalf("hosts:\n%s", a.hosts(t))
 	}
 }
 

@@ -433,8 +433,13 @@ func TestDiscoveryValidation(t *testing.T) {
 		"bad suffix": "discovery:\n  - suffix: .exa mple.com\n    kube_context: c\ntunnels: []\n",
 		"duplicate":  "discovery:\n  - suffix: .example.com\n    kube_context: c\n  - suffix: example.com\n    kube_context: d\ntunnels: []\n",
 	} {
-		if _, err := Load(writeTempConfig(t, body)); err == nil {
-			t.Errorf("%s: expected an error", name)
+		cfg, err := Load(writeTempConfig(t, body))
+		if err != nil {
+			t.Errorf("%s: a bad discovery rule must not fail the load: %v", name, err)
+			continue
+		}
+		if cfg.ValidateDiscovery() == nil {
+			t.Errorf("%s: expected a discovery error", name)
 		}
 	}
 }

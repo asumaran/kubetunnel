@@ -124,7 +124,7 @@ func expect(t *testing.T, r *Report, verdict string, nextHas ...string) {
 func TestNotTunneled(t *testing.T) {
 	w := newWorld()
 	r := w.run(t, "https://A.example.test/x?y=1")
-	expect(t, r, NotTunneled, "tunnelctl --socket /tmp/alt/kt.sock open https://a.example.test/x?y=1")
+	expect(t, r, NotTunneled, "tunnelctl --socket /tmp/alt/kt.sock open 'https://a.example.test/x?y=1'")
 	if r.Host != "a.example.test" || r.Discovery == nil || r.Discovery.KubeContext != "ctx" {
 		t.Fatalf("report = %+v", r)
 	}
@@ -182,7 +182,7 @@ func TestTunnelStates(t *testing.T) {
 	w.running("a")
 	w.daemon.tunnels[0].State = supervisor.StateBackoff
 	w.daemon.tunnels[0].LastError = "connection refused"
-	expect(t, w.run(t, "a.example.test"), TunnelNotReady, "logs --tail 50 --filter 'tunnel:a'")
+	expect(t, w.run(t, "a.example.test"), TunnelNotReady, "logs --tail 50 --filter tunnel:a")
 
 	w.daemon.tunnels[0].State = supervisor.StateAuthRequired
 	expect(t, w.run(t, "a.example.test"), AuthRequired, "tunnelctl --socket /tmp/alt/kt.sock resume")
@@ -270,5 +270,20 @@ func TestParseScutil(t *testing.T) {
 	if len(v) != 2 || v[0].Name != "Corp VPN" || v[0].Status != "Disconnected" || v[1].Status != "Connected" ||
 		v[1].Type != "VPN (io.tailscale.ipn.macsys)" {
 		t.Fatalf("vpns = %+v", v)
+	}
+}
+
+func TestNextCommandsAreQuoted(t *testing.T) {
+	c := CLI{Socket: "/tmp/alt dir/kt.sock"}
+	got := c.Open("https://a.example.test/p?x=1&y=it's", "--group", "pr-1")
+	want := `tunnelctl --socket '/tmp/alt dir/kt.sock' open 'https://a.example.test/p?x=1&y=it'\''s' --group pr-1`
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if c.AllowSuffix("example.test", "") != "" {
+		t.Fatal("a two-label host must not suggest a one-label suffix")
+	}
+	if got := (CLI{}).AllowSuffix("a.example.test", "/tmp/my allow"); got != "sudo tunnelctl allow-suffix .example.test --file '/tmp/my allow'" {
+		t.Fatalf("allow = %s", got)
 	}
 }

@@ -293,23 +293,6 @@ func (c *Config) applyDefaults() error {
 // Validate checks the full tunnel set (main config plus tunnels.d). Zero
 // tunnels is valid: closing the last tunnel must still reload.
 func (c *Config) Validate() error {
-	suffixes := map[string]bool{}
-	for i, r := range c.Discovery {
-		prefix := fmt.Sprintf("discovery[%d] (%q)", i, r.Suffix)
-		if r.Suffix == "" || r.Suffix == "." {
-			return fmt.Errorf("%s: suffix required (e.g. .staging.example.com)", prefix)
-		}
-		if err := dnsname.Validate(r.Suffix[1:]); err != nil {
-			return fmt.Errorf("%s: %w", prefix, err)
-		}
-		if r.KubeContext == "" {
-			return fmt.Errorf("%s: kube_context required", prefix)
-		}
-		if suffixes[r.Suffix] {
-			return fmt.Errorf("%s: duplicate suffix", prefix)
-		}
-		suffixes[r.Suffix] = true
-	}
 	names := map[string]bool{}
 	routes := map[string]string{} // hostname + path_prefix -> tunnel name
 	localPorts := map[int]string{}
@@ -383,6 +366,30 @@ func (c *Config) HostnameList() []string {
 	return out
 }
 
+// ValidateDiscovery checks the discovery: rules. Validate leaves them out
+// on purpose: only `tunnelctl open` and `doctor` read them, so a mistake
+// there must not stop the daemon from loading the tunnels.
+func (c *Config) ValidateDiscovery() error {
+	suffixes := map[string]bool{}
+	for i, r := range c.Discovery {
+		prefix := fmt.Sprintf("discovery[%d] (%q)", i, r.Suffix)
+		if r.Suffix == "" || r.Suffix == "." {
+			return fmt.Errorf("%s: suffix required (e.g. .staging.example.com)", prefix)
+		}
+		if err := dnsname.Validate(r.Suffix[1:]); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		if r.KubeContext == "" {
+			return fmt.Errorf("%s: kube_context required", prefix)
+		}
+		if suffixes[r.Suffix] {
+			return fmt.Errorf("%s: duplicate suffix", prefix)
+		}
+		suffixes[r.Suffix] = true
+	}
+	return nil
+}
+
 // DiscoveryFor returns the discovery rule for hostname: the one with the
 // longest suffix that ends hostname on a label boundary, or nil.
 func (c *Config) DiscoveryFor(hostname string) *DiscoveryRule {
@@ -390,6 +397,9 @@ func (c *Config) DiscoveryFor(hostname string) *DiscoveryRule {
 	var best *DiscoveryRule
 	for i := range c.Discovery {
 		r := &c.Discovery[i]
+		if r.KubeContext == "" || !strings.HasPrefix(r.Suffix, ".") || len(r.Suffix) < 2 {
+			continue // invalid; ValidateDiscovery reports it
+		}
 		if len(h) > len(r.Suffix) && strings.HasSuffix(h, r.Suffix) {
 			if best == nil || len(r.Suffix) > len(best.Suffix) {
 				best = r

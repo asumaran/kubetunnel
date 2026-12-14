@@ -130,7 +130,8 @@ discovery:
 ### `tunnelctl doctor <url|host> [--json] [--public-resolver host:port]`
 
 Read-only. Reports `daemon` (reachable, socket, paths from `/info`),
-`resolution.system` and `resolution.public` (default resolver `1.1.1.1:53`),
+`resolution.system` and `resolution.public` (an A/AAAA query straight to
+`1.1.1.1:53` by default, never the hosts file),
 `hosts_entry` (`file`, `state`: `in_block` / `outside_block` / `none`, `addr`
 of the first matching line, `entries`), `allowlist` (`valid`, `allowed`,
 `matched_suffix`, `suggested_suffix`, `fix`), `discovery` (matching rule or
@@ -161,17 +162,25 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
 ### `tunnelctl open <url> [--group <name>] [--context <ctx>] [--namespace <ns>] [--service <svc> --port <n>] [--dry-run] [--wait 60s] [--json]`
 
 1. If the host's suffix is not allowed: exit 4, `action: suffix_not_allowed`,
-   `fix` and `next` hold the one sudo command; nothing is written.
+   `fix` holds the one sudo command and `next` that command followed by the
+   same `open` (run it as is: `open` reads the allowlist fresh, no reload
+   needed in between); nothing is written. A `--dry-run` does not stop here:
+   it reports `suffix_allowed: false` and `fix` and goes on.
 2. Context from `--context` (`context_source: flag`) or `discovery:`
    (`discovery`).
 3. Discovery with `kubectl get -o json` (`-A`, or `-n` with `--namespace`):
    VirtualService, then HTTPRoute, then Ingress; a kind the cluster does not
    serve is skipped (a `notes` line), any other kubectl error (auth, RBAC,
-   network) stops with exit 1. Several VirtualServices for one host are merged
+   network, also when reading a Service) stops with exit 1. VirtualServices
+   bound only to `mesh` are ignored. Several VirtualServices for one host are merged
    when their paths do not overlap. `--service/--port` skip discovery.
 4. Translation: one tunnel per path prefix (prefix `/` is the catch-all), a
    prefix rewrite to `/` becomes `strip_prefix`, named or omitted ports are
-   read from the Service. Regex or exact paths, weights, header matches,
+   read from the Service. Istio matches prefixes as plain strings and
+   kubetunnel as whole path segments: a prefix without a trailing `/` gets a
+   `notes` line, and a path an earlier, shorter prefix takes only as a string
+   is manual. Regex or exact paths, weights, header, `gateways` or `port`
+   matches,
    redirects, regex or authority rewrites, subsets, overlapping
    VirtualServices, and a Service without selector end as exit 3,
    `action: manual`, with a `manual` list (`reason`, `kind`, `namespace`,
@@ -179,9 +188,11 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
    `--namespace --service --port`.
 5. Free local ports in 41000-41999 (not in the config, not listening), names
    `<host-with-dashes>` or `<host-with-dashes>-<path>`, written to
-   `tunnels.d/<group>.yaml` (default group: the hostname with dashes; several
+   `tunnels.d/<group>.yaml` (default group: the hostname with dashes, cut
+   with a hash suffix past 63 characters; several
    hosts may share a `--group`) under a lock; the file is restored if
-   validation or the reload fails. Then reload, wait for `Running` (`--wait`),
+   validation or the reload fails (and reloaded again so the daemon follows
+   the restored file). Then reload, wait for `Running` (`--wait`),
    and verify with `doctor`.
 
 JSON: `host`, `url`, `action` (`opened`, `already_open`, `dry_run`, `manual`,
@@ -209,7 +220,8 @@ JSON: `host`, `group`, `action` (`closed`, `partial`, `not_open`, `error`),
 
 Exit status: 0 closed or nothing was open; 1 error; 2 something remains (a
 main-config tunnel, or a hosts line outside the allowlist that only
-`sudo tunnelctl install` removes).
+`sudo tunnelctl install` removes, also when nothing was open). A `hosts`
+entry whose file could not be read has `state: unknown`.
 
 ## Recipe: add a tunnel by hand (fallback)
 
