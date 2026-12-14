@@ -390,3 +390,51 @@ func TestTunnelsDirUnreadable(t *testing.T) {
 		t.Fatal("an unreadable tunnels.d loaded as empty")
 	}
 }
+
+func TestDiscoveryRules(t *testing.T) {
+	p := writeTempConfig(t, `
+discovery:
+  - suffix: .example.com
+    kube_context: ctx-wide
+  - suffix: Staging.Example.com.
+    kube_context: ctx-staging
+tunnels: []
+`)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Discovery[1].Suffix != ".staging.example.com" {
+		t.Fatalf("suffix not normalized: %q", cfg.Discovery[1].Suffix)
+	}
+	cases := map[string]string{
+		"a.staging.example.com": "ctx-staging",
+		"A.STAGING.example.com": "ctx-staging",
+		"b.example.com":         "ctx-wide",
+		"staging.example.com":   "ctx-wide",
+		"example.com":           "",
+		"a.notexample.com":      "",
+	}
+	for host, want := range cases {
+		got := ""
+		if r := cfg.DiscoveryFor(host); r != nil {
+			got = r.KubeContext
+		}
+		if got != want {
+			t.Errorf("DiscoveryFor(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
+func TestDiscoveryValidation(t *testing.T) {
+	for name, body := range map[string]string{
+		"no context": "discovery:\n  - suffix: .example.com\ntunnels: []\n",
+		"no suffix":  "discovery:\n  - kube_context: c\ntunnels: []\n",
+		"bad suffix": "discovery:\n  - suffix: .exa mple.com\n    kube_context: c\ntunnels: []\n",
+		"duplicate":  "discovery:\n  - suffix: .example.com\n    kube_context: c\n  - suffix: example.com\n    kube_context: d\ntunnels: []\n",
+	} {
+		if _, err := Load(writeTempConfig(t, body)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}

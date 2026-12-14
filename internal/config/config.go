@@ -28,7 +28,11 @@ type Config struct {
 	AccessLog     AccessLogConfig     `yaml:"access_log"`
 	Environment   EnvironmentConfig   `yaml:"environment"`
 	Notifications NotificationsConfig `yaml:"notifications"`
-	Tunnels       []Tunnel            `yaml:"tunnels"`
+	// Discovery maps hostname suffixes to the kube context `tunnelctl open`
+	// and `tunnelctl doctor` use for them. Company details live here, in the
+	// user's config, never in the code.
+	Discovery []DiscoveryRule `yaml:"discovery,omitempty"`
+	Tunnels   []Tunnel        `yaml:"tunnels"`
 
 	// path is the main config file as loaded (expanded, symlinks kept).
 	path string
@@ -37,6 +41,14 @@ type Config struct {
 // tunnelsFile is the only shape a tunnels.d file may have.
 type tunnelsFile struct {
 	Tunnels []Tunnel `yaml:"tunnels"`
+}
+
+// DiscoveryRule says which kube context serves the hostnames under Suffix
+// (".staging.example.com" covers "a.staging.example.com"). When several
+// rules match, the longest suffix wins.
+type DiscoveryRule struct {
+	Suffix      string `yaml:"suffix"`
+	KubeContext string `yaml:"kube_context"`
 }
 
 // NotificationsConfig tunes the desktop notifications the daemon posts.
@@ -243,6 +255,15 @@ func (c *Config) applyDefaults() error {
 		c.Logging.MaxAgeDays = 30
 	}
 
+	for i := range c.Discovery {
+		r := &c.Discovery[i]
+		r.Suffix = dnsname.Normalize(strings.TrimSpace(r.Suffix))
+		if r.Suffix != "" && !strings.HasPrefix(r.Suffix, ".") {
+			r.Suffix = "." + r.Suffix
+		}
+		r.KubeContext = strings.TrimSpace(r.KubeContext)
+	}
+
 	for i := range c.Tunnels {
 		t := &c.Tunnels[i]
 		if t.RemotePort == 0 {
@@ -272,6 +293,23 @@ func (c *Config) applyDefaults() error {
 // Validate checks the full tunnel set (main config plus tunnels.d). Zero
 // tunnels is valid: closing the last tunnel must still reload.
 func (c *Config) Validate() error {
+	suffixes := map[string]bool{}
+	for i, r := range c.Discovery {
+		prefix := fmt.Sprintf("discovery[%d] (%q)", i, r.Suffix)
+		if r.Suffix == "" || r.Suffix == "." {
+			return fmt.Errorf("%s: suffix required (e.g. .staging.example.com)", prefix)
+		}
+		if err := dnsname.Validate(r.Suffix[1:]); err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		if r.KubeContext == "" {
+			return fmt.Errorf("%s: kube_context required", prefix)
+		}
+		if suffixes[r.Suffix] {
+			return fmt.Errorf("%s: duplicate suffix", prefix)
+		}
+		suffixes[r.Suffix] = true
+	}
 	names := map[string]bool{}
 	routes := map[string]string{} // hostname + path_prefix -> tunnel name
 	localPorts := map[int]string{}
@@ -343,6 +381,22 @@ func (c *Config) HostnameList() []string {
 		out = append(out, t.Hostname)
 	}
 	return out
+}
+
+// DiscoveryFor returns the discovery rule for hostname: the one with the
+// longest suffix that ends hostname on a label boundary, or nil.
+func (c *Config) DiscoveryFor(hostname string) *DiscoveryRule {
+	h := dnsname.Normalize(hostname)
+	var best *DiscoveryRule
+	for i := range c.Discovery {
+		r := &c.Discovery[i]
+		if len(h) > len(r.Suffix) && strings.HasSuffix(h, r.Suffix) {
+			if best == nil || len(r.Suffix) > len(best.Suffix) {
+				best = r
+			}
+		}
+	}
+	return best
 }
 
 // Route is the client-facing address a tunnel answers on: the hostname plus

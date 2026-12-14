@@ -40,6 +40,17 @@ environment:
   extra:
     USE_GKE_GCLOUD_AUTH_PLUGIN: "True"
 
+# Which kube context serves which hostnames, for `tunnelctl open <url>` and
+# `tunnelctl doctor <url>`: the longest suffix that ends the hostname wins.
+# With it, `tunnelctl open https://foo.staging.internal.example.com` finds the
+# route (VirtualService, HTTPRoute or Ingress) in that context and writes the
+# tunnels to tunnels.d/ next to this file, never into this file.
+discovery:
+  - suffix: .staging.internal.example.com
+    kube_context: gke_my-project_us-central1_staging
+
+# Tunnels from tunnels.d/*.yaml (each with a top-level `tunnels:` key) are
+# added to these; names, routes and local ports must be unique across all.
 tunnels:
   - name: api
     hostname: api.staging.internal.example.com

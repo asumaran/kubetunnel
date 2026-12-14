@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,8 +49,15 @@ func main() {
 	root.AddCommand(uninstallCmd())
 	root.AddCommand(debugCmd())
 	root.AddCommand(allowSuffixCmd())
+	root.AddCommand(doctorCmd())
+	root.AddCommand(openCmd())
+	root.AddCommand(closeCmd())
 
 	if err := root.Execute(); err != nil {
+		var code exitCode
+		if errors.As(err, &code) {
+			os.Exit(int(code))
+		}
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}

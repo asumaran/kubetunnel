@@ -24,7 +24,8 @@ kubetunnel cannot either.
 | What | Path |
 |---|---|
 | User config (hand-edited) | `~/.config/kubetunnel/config.yaml` |
-| Extra tunnel files (one per group, written by you or by tools) | `~/.config/kubetunnel/tunnels.d/*.yaml`, each with a `tunnels:` key |
+| Extra tunnel files (one per group, written by `tunnelctl open` or by hand) | `~/.config/kubetunnel/tunnels.d/*.yaml`, each with a `tunnels:` key |
+| Which kube context serves which hostname suffix (for `open`/`doctor`) | `discovery:` in the user config |
 | Hostname suffixes the daemon may add to `/etc/hosts` (root-owned) | `/etc/kubetunnel/allowed-suffixes` |
 | Certs issued by mkcert | `~/.local/share/kubetunnel/certs/` |
 | Logs (JSON lines) | `~/Library/Logs/kubetunnel/{daemon,access,kubectl}.log` |
@@ -104,10 +105,118 @@ The script copies `config.example.yaml` to `~/.config/kubetunnel/config.yaml`
 when none exists. The example tunnels point at `example.com` hosts and will
 sit in `Backoff`; replace them with real tunnels (next section) and reload.
 
-## Recipe: add a tunnel for a hostname
+## Recipe: open, check and close a URL (use this first)
 
-The usual request is "I want to open `https://foo.staging.example.com`
-locally". Follow the steps in order.
+Three commands do the whole job for a URL; each takes `--json`, and the JSON
+is the contract (field names below). They always talk to the daemon on
+`--socket` and read its paths from it (`/info`): config, `tunnels.d`, hosts
+file, allowlist and front address are never assumed.
+
+```bash
+tunnelctl doctor https://foo.staging.example.com --json   # read-only diagnosis
+tunnelctl open   https://foo.staging.example.com --json   # discover, write tunnels.d, reload, verify
+tunnelctl close  foo.staging.example.com --json           # remove, reload, check the hosts line left
+```
+
+`open` needs the kube context for the host. Pass `--context`, or give the user
+config a `discovery:` list once (the longest matching suffix wins):
+
+```yaml
+discovery:
+  - suffix: .staging.example.com
+    kube_context: gke_my-project_europe-west1_staging
+```
+
+### `tunnelctl doctor <url|host> [--json] [--public-resolver host:port]`
+
+Read-only. Reports `daemon` (reachable, socket, paths from `/info`),
+`resolution.system` and `resolution.public` (default resolver `1.1.1.1:53`),
+`hosts_entry` (`file`, `state`: `in_block` / `outside_block` / `none`, `addr`
+of the first matching line, `entries`), `allowlist` (`valid`, `allowed`,
+`matched_suffix`, `suggested_suffix`, `fix`), `discovery` (matching rule or
+null), `tunnels` (name, path_prefix, state, last_error, local_port, target,
+source), `vpns` (from `scutil --nc list`: name, status, type), and two HTTPS
+probes, `front_probe` (dials the daemon's `listen_addr` with the host as SNI;
+only when the host has tunnels) and `system_probe` (normal resolution). Each
+probe has `status`, `size`, `remote_ip`, `server`, `via`, `location`,
+`body_prefix` (first 256 bytes), `tls_verified`, `error`; 5 s timeout, no
+redirects followed. It ends with `verdict`, `reason` and `next` (commands):
+
+| `verdict` | Meaning | `next` |
+|---|---|---|
+| `tunneled_ok` | tunnels Running, host in the daemon's hosts file, `front_probe` answered by the service; with `/etc/hosts` also `system_probe.remote_ip` loopback | none |
+| `tunnel_not_ready` | a tunnel is not `Running`, the hosts entry is not written yet, or the front answered with its own 404/502/503 | `tunnelctl logs ...` or `tunnelctl reload` |
+| `auth_required` | the kube context's credentials are rejected; the tunnel is paused | log in again, then `tunnelctl resume` |
+| `stale_hosts_entry` | the hosts file maps the host to 127.0.0.1 with no tunnel, or a line points it elsewhere and wins over the block | `tunnelctl open <url>` (or edit the line outside the block) |
+| `not_tunneled` | no tunnel serves the host (or the path), or the system resolves it elsewhere despite the hosts entry | `tunnelctl open <url>`; DNS cache flush |
+| `suffix_not_allowed` | the daemon may not map this host | `sudo tunnelctl allow-suffix <.suffix>` then `tunnelctl open <url>` |
+| `daemon_down` | the socket does not answer | `sudo launchctl kickstart system/dev.kubetunnel` |
+| `target_gone` | a tunnel's last error says its namespace/Service/pod no longer exists | `tunnelctl close <host>`, then `open` again |
+
+Exit status: 0 for `tunneled_ok`, 2 for any other verdict, 1 on error.
+`doctor` knows nothing about any company's network: a `system_probe` that
+reached a public load balancer is reported as facts (`remote_ip`, `via`,
+`server`, `size`, `body_prefix`) for you to interpret.
+
+### `tunnelctl open <url> [--group <name>] [--context <ctx>] [--namespace <ns>] [--service <svc> --port <n>] [--dry-run] [--wait 60s] [--json]`
+
+1. If the host's suffix is not allowed: exit 4, `action: suffix_not_allowed`,
+   `fix` and `next` hold the one sudo command; nothing is written.
+2. Context from `--context` (`context_source: flag`) or `discovery:`
+   (`discovery`).
+3. Discovery with `kubectl get -o json` (`-A`, or `-n` with `--namespace`):
+   VirtualService, then HTTPRoute, then Ingress; a kind the cluster does not
+   serve is skipped (a `notes` line), any other kubectl error (auth, RBAC,
+   network) stops with exit 1. Several VirtualServices for one host are merged
+   when their paths do not overlap. `--service/--port` skip discovery.
+4. Translation: one tunnel per path prefix (prefix `/` is the catch-all), a
+   prefix rewrite to `/` becomes `strip_prefix`, named or omitted ports are
+   read from the Service. Regex or exact paths, weights, header matches,
+   redirects, regex or authority rewrites, subsets, overlapping
+   VirtualServices, and a Service without selector end as exit 3,
+   `action: manual`, with a `manual` list (`reason`, `kind`, `namespace`,
+   `name`, `rule`, `object`); nothing is written. Decide, then rerun with
+   `--namespace --service --port`.
+5. Free local ports in 41000-41999 (not in the config, not listening), names
+   `<host-with-dashes>` or `<host-with-dashes>-<path>`, written to
+   `tunnels.d/<group>.yaml` (default group: the hostname with dashes; several
+   hosts may share a `--group`) under a lock; the file is restored if
+   validation or the reload fails. Then reload, wait for `Running` (`--wait`),
+   and verify with `doctor`.
+
+JSON: `host`, `url`, `action` (`opened`, `already_open`, `dry_run`, `manual`,
+`suffix_not_allowed`, `error`), `group`, `file`, `kube_context`,
+`context_source`, `suffix_allowed`, `fix`, `routes`, `backends`, `manual`,
+`notes`, `tunnels`, `reload` (the reload response), `states`, `doctor` (the
+full doctor report), `verdict`, `next`, `error`, `exit_code`.
+
+Exit status: 0 opened (or already open) and verified, or a dry run; 1 error;
+2 written but not verified (see `verdict` and `states`; e.g. the backend is
+scaled to zero); 3 manual; 4 suffix not allowed. Opening a host that is
+already open reports its state and writes nothing.
+
+### `tunnelctl close <host> | --group <name> [--json]`
+
+Removes the host's tunnels from every `tunnels.d` file (a file left empty is
+deleted), or with `--group` deletes `tunnels.d/<name>.yaml`; then reloads and
+checks the daemon's hosts file. Tunnels from the main config are never
+touched: they come back under `kept`.
+
+JSON: `host`, `group`, `action` (`closed`, `partial`, `not_open`, `error`),
+`removed` (`name`, `hostname`, `file`), `deleted_files`, `edited_files`,
+`kept` (`name`, `source`, `reason`), `reload`, `hosts` (`hostname`,
+`present`, `state`, `reason`), `next`, `error`, `exit_code`.
+
+Exit status: 0 closed or nothing was open; 1 error; 2 something remains (a
+main-config tunnel, or a hosts line outside the allowlist that only
+`sudo tunnelctl install` removes).
+
+## Recipe: add a tunnel by hand (fallback)
+
+Use this when `open` ends in `manual`, or to understand what it does.
+
+The request is "I want to open `https://foo.staging.example.com` locally".
+Follow the steps in order.
 
 ### 1. Find the Service behind the hostname
 
@@ -225,7 +334,7 @@ means the path matched no `path_prefix` and there is no catch-all.
 
 ## Recipe: remove a tunnel
 
-Delete its block from the config (or its file from `tunnels.d`), then
+`tunnelctl close <host>` for tunnels in `tunnels.d`. By hand: delete its block from the config (or its file from `tunnels.d`), then
 `tunnelctl reload`. The reload unloads its cert and removes its hosts entry
 (`hosts - <host>`) when its suffix is allowed. An entry outside the allowlist
 (added earlier by `sudo tunnelctl install`) is never touched by the daemon:
@@ -233,6 +342,9 @@ reload lists it as `hosts stale <host>` and `sudo tunnelctl install` cleans
 it. Without an allowlist the daemon leaves `/etc/hosts` alone.
 
 ## Recipe: diagnose a tunnel that is not `Running`
+
+Start with `tunnelctl doctor <url> --json`; the table below explains the log
+lines behind its verdicts.
 
 ```bash
 tunnelctl status            # --json adds each tunnel's source file
@@ -285,6 +397,9 @@ tunnelctl restart --name <name>
 tunnelctl reload                         # after any config edit (--json for the result)
 tunnelctl status --json                  # machine-readable status, with each tunnel's source file
 tunnelctl allow-suffix --list            # suffixes the daemon may map on reload
+tunnelctl doctor <url> --json            # why a URL does or does not go through kubetunnel
+tunnelctl open <url> --json              # tunnel a URL (discovery, tunnels.d, reload, verify)
+tunnelctl close <host> --json            # undo open
 ```
 
 ## Things not to do

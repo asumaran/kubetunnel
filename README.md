@@ -150,16 +150,16 @@ This writes a `visudo`-validated snippet at `/etc/sudoers.d/kubetunnel-dev` that
 
 ## Using it with an AI agent
 
-[`AGENTS.md`](./AGENTS.md) is written for AI coding agents (Claude Code, Codex, Cursor and the like): prerequisites to check, the step-by-step recipe to add a tunnel for a hostname (how to find the Service behind it, `path_prefix`/`strip_prefix`, `tunnels.d`, `reload` and the one-time `sudo tunnelctl allow-suffix`), how to diagnose a tunnel that is not `Running`, and how to update. A prompt that gets a fresh agent going:
+[`AGENTS.md`](./AGENTS.md) is written for AI coding agents (Claude Code, Codex, Cursor and the like): the three commands that do the job end to end (`tunnelctl doctor`, `open` and `close`, all with `--json`, their verdicts and exit codes), prerequisites to check, the manual recipe to add a tunnel for a hostname (how to find the Service behind it, `path_prefix`/`strip_prefix`, `tunnels.d`, `reload` and the one-time `sudo tunnelctl allow-suffix`), how to diagnose a tunnel that is not `Running`, and how to update. A prompt that gets a fresh agent going:
 
 ```
 I use kubetunnel (https://github.com/asumaran/kubetunnel, cloned at ~/Developer/kubetunnel)
 to open internal Kubernetes URLs locally. Read AGENTS.md in that repo before doing
 anything. My kube context is <context>. I want https://<hostname>/ to work in my
-browser: find the Service behind that hostname in the cluster, add the tunnel to
-~/.config/kubetunnel/tunnels.d/, run tunnelctl reload, and if it skips the hostname
-tell me the one sudo command it prints. Verify with tunnelctl status and a curl that
-reports remote_ip=127.0.0.1.
+browser: run tunnelctl doctor and tunnelctl open on it (with --context <context>
+unless my config has a discovery: rule), and if it needs sudo tell me the one
+command it prints. If open ends in "manual", read the objects it found and add the
+tunnel by hand following AGENTS.md. Done is doctor's verdict tunneled_ok.
 ```
 
 ## Commands
@@ -178,6 +178,10 @@ tunnelctl reload                                     # hot-reload config, certs 
 tunnelctl debug --name api                           # dump config + recent entries
 sudo tunnelctl allow-suffix .example.com             # let reload map hostnames under a suffix
 tunnelctl allow-suffix --list                        # show the allowed suffixes
+tunnelctl doctor https://a.example.com --json        # read-only diagnosis of a URL, with a verdict
+tunnelctl open https://a.example.com --json          # discover the Service, write tunnels.d, reload, verify
+tunnelctl open https://a.example.com --dry-run       # show the tunnels open would write
+tunnelctl close a.example.com --json                 # remove what open wrote and reload
 tunnelctl shutdown --yes                             # stop the daemon; launchd does NOT relaunch it
 sudo tunnelctl uninstall                             # remove hosts entries + plist
 ```
@@ -230,6 +234,8 @@ Each tunnel needs at minimum `name`, `hostname`, `kube_context`, `namespace`, `t
 - `strip_prefix` — a leading path prefix removed from every request before it is forwarded to the backend. Use it to replay an Istio `VirtualService` rewrite that `kubectl port-forward` bypasses, e.g. `strip_prefix: /cms-shield` turns `/cms-shield/foo` into `/foo` so the canonical public URL keeps working end-to-end.
 - `health_check` — `path`, `interval`, `timeout`, `fail_threshold`. Leave it out entirely if the target has no cheap health endpoint; the supervisor will still detect kubectl crashes without it.
 - `headers` — extra headers to inject into every request going through the proxy for that tunnel.
+- `discovery` (top level) — a list of `{suffix, kube_context}`: the kube context `tunnelctl open` and `doctor` use for hostnames under each suffix (longest suffix wins). It keeps company cluster names in your config, out of the commands.
+- `tunnels.d/*.yaml` (next to the config) — extra files with a `tunnels:` key, merged into the config; `tunnelctl open` writes one per group and `close` removes it. The main config is never edited by a program.
 - `environment.path_additions` / `environment.extra` — globally prepended to `PATH` and merged into the env of every `kubectl` subprocess. Important when the daemon runs under launchd with a minimal `PATH` and cannot find auth plugins like `gke-gcloud-auth-plugin` under `/usr/local/share/google-cloud-sdk/bin`.
 
 ## Log locations

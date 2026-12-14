@@ -1,0 +1,308 @@
+package discover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// fakeKubectl serves the fixtures in testdata. errs maps a resource (or
+// "service") to the stderr kubectl would print, as a failed run.
+type fakeKubectl struct {
+	t     *testing.T
+	lists map[string]string // resource -> fixture file
+	errs  map[string]string
+	calls []string
+}
+
+func (f *fakeKubectl) Run(ctx context.Context, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, strings.Join(args, " "))
+	var resource, name, ns string
+	for i, a := range args {
+		switch {
+		case a == "get" && i+1 < len(args):
+			resource = args[i+1]
+			if resource == "service" && i+2 < len(args) {
+				name = args[i+2]
+			}
+		case a == "-n" && i+1 < len(args):
+			ns = args[i+1]
+		}
+	}
+	if msg, ok := f.errs[resource]; ok {
+		return nil, &CmdError{Args: args, Stderr: msg, Err: errors.New("exit status 1")}
+	}
+	if resource == "service" {
+		var svcs map[string]json.RawMessage
+		if err := json.Unmarshal(f.read("services.json"), &svcs); err != nil {
+			f.t.Fatal(err)
+		}
+		raw, ok := svcs[ns+"/"+name]
+		if !ok {
+			return nil, &CmdError{Args: args, Stderr: `Error from server (NotFound): services "` + name + `" not found`, Err: errors.New("exit status 1")}
+		}
+		return raw, nil
+	}
+	file, ok := f.lists[resource]
+	if !ok {
+		return []byte(`{"items":[]}`), nil
+	}
+	return f.read(file), nil
+}
+
+func (f *fakeKubectl) read(name string) []byte {
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return b
+}
+
+func newFake(t *testing.T) *fakeKubectl {
+	return &fakeKubectl{t: t, lists: map[string]string{
+		"virtualservices.networking.istio.io":  "virtualservices.json",
+		"httproutes.gateway.networking.k8s.io": "httproutes.json",
+		"ingresses.networking.k8s.io":          "ingresses.json",
+	}, errs: map[string]string{}}
+}
+
+func find(t *testing.T, k Kubectl, host string) *Result {
+	t.Helper()
+	res, err := Find(context.Background(), k, Options{Context: "ctx"}, host)
+	if err != nil {
+		t.Fatalf("Find(%s): %v", host, err)
+	}
+	return res
+}
+
+func manualReasons(r *Result) []string {
+	var out []string
+	for _, m := range r.Manual {
+		out = append(out, m.Rule+": "+m.Reason)
+	}
+	return out
+}
+
+func TestVirtualServiceTranslation(t *testing.T) {
+	res := find(t, newFake(t), "Shop.Example.Test")
+	if len(res.Manual) != 0 {
+		t.Fatalf("unexpected manual: %v", manualReasons(res))
+	}
+	want := []Backend{
+		{PathPrefix: "/api", StripPrefix: "/api", Namespace: "web", Service: "api", Port: 8080},
+		{PathPrefix: "/static", Namespace: "cdn", Service: "static", Port: 80},
+		{PathPrefix: "/assets", Namespace: "cdn", Service: "static", Port: 80},
+		{Namespace: "web", Service: "frontend", Port: 80},
+	}
+	if !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends:\n got %+v\nwant %+v", res.Backends, want)
+	}
+	if len(res.Routes) != 1 || res.Routes[0] != (Route{Kind: "VirtualService", Namespace: "web", Name: "shop"}) {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	notes := strings.Join(res.Notes, "\n")
+	if !strings.Contains(notes, `"/api/v2" is never reached`) || !strings.Contains(notes, "header manipulation ignored") {
+		t.Fatalf("notes = %s", notes)
+	}
+}
+
+func TestVirtualServiceManualCases(t *testing.T) {
+	res := find(t, newFake(t), "odd.example.test")
+	reasons := strings.Join(manualReasons(res), "\n")
+	for _, want := range []string{
+		"(regex): the route matches the path by regex",
+		"(canary): the route splits traffic across 2 destinations",
+		"(by-header): the route matches on headers",
+		"(exact): the route matches the exact path \"/health\"",
+		"(external): destination \"api.partner.example.com\" is not a Service",
+		"(rewrite): the route rewrites \"/old\" to \"/new\"",
+		"(headless): Service web/headless has no selector",
+		"(redirect): the route is a redirect",
+	} {
+		if !strings.Contains(reasons, want) {
+			t.Errorf("missing manual %q in:\n%s", want, reasons)
+		}
+	}
+	if len(res.Manual) != 8 {
+		t.Errorf("manual count = %d:\n%s", len(res.Manual), reasons)
+	}
+	// What did translate is still listed, for context.
+	if len(res.Backends) != 1 || res.Backends[0].Service != "frontend" {
+		t.Errorf("backends = %+v", res.Backends)
+	}
+	for _, m := range res.Manual {
+		if len(m.Object) == 0 {
+			t.Errorf("manual %q has no object", m.Reason)
+		}
+	}
+}
+
+func TestManualObjectIsTrimmed(t *testing.T) {
+	res := find(t, newFake(t), "twin.example.test")
+	if len(res.Manual) != 2 || !strings.Contains(res.Manual[0].Reason, "2 VirtualServices serve twin.example.test with overlapping paths") {
+		t.Fatalf("manual = %v", manualReasons(res))
+	}
+	res = find(t, newFake(t), "odd.example.test")
+	obj := string(res.Manual[0].Object)
+	if !strings.Contains(obj, `"odd"`) {
+		t.Fatalf("object = %s", obj)
+	}
+	// The shop VS carries managedFields and last-applied; trim drops them.
+	raw := []byte(`{"metadata":{"name":"x","managedFields":[1],"annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{}"}}}`)
+	if got := string(trim(raw)); strings.Contains(got, "managedFields") || strings.Contains(got, "last-applied") {
+		t.Fatalf("trim kept bulk: %s", got)
+	}
+}
+
+func TestVirtualServicesMergeWhenDisjoint(t *testing.T) {
+	res := find(t, newFake(t), "split.example.test")
+	want := []Backend{
+		{PathPrefix: "/a", StripPrefix: "/a", Namespace: "web", Service: "api", Port: 8080},
+		{PathPrefix: "/b", Namespace: "cdn", Service: "static", Port: 80},
+	}
+	if len(res.Manual) != 0 || !reflect.DeepEqual(res.Backends, want) || len(res.Routes) != 2 {
+		t.Fatalf("backends %+v routes %+v manual %v", res.Backends, res.Routes, manualReasons(res))
+	}
+}
+
+func TestRewriteReasons(t *testing.T) {
+	reasons := strings.Join(manualReasons(find(t, newFake(t), "rx.example.test")), "\n")
+	for _, want := range []string{
+		"(regex-rewrite): the route rewrites the path with a regex",
+		`(authority): the route rewrites the authority to "api.web.svc.cluster.local"`,
+	} {
+		if !strings.Contains(reasons, want) {
+			t.Errorf("missing %q in:\n%s", want, reasons)
+		}
+	}
+}
+
+func TestOverlap(t *testing.T) {
+	cases := []struct {
+		sets [][]string
+		want bool
+	}{
+		{[][]string{{"/a"}, {"/b"}}, false},
+		{[][]string{{"/a"}, {"/ab"}}, true},
+		{[][]string{{""}, {"/b"}}, true},
+		{[][]string{{"/a", "/c"}, {"/b"}, {"/d"}}, false},
+		{[][]string{{"/a"}, {"/a"}}, true},
+	}
+	for _, c := range cases {
+		if got := overlap(c.sets); got != c.want {
+			t.Errorf("overlap(%v) = %v", c.sets, got)
+		}
+	}
+}
+
+func TestWildcardHost(t *testing.T) {
+	res := find(t, newFake(t), "a.wild.example.test")
+	if len(res.Backends) != 1 || res.Backends[0].Service != "frontend" || res.Backends[0].Port != 80 {
+		t.Fatalf("backends = %+v manual = %v", res.Backends, manualReasons(res))
+	}
+}
+
+func TestHTTPRouteTranslation(t *testing.T) {
+	res := find(t, newFake(t), "gw.example.test")
+	want := []Backend{
+		{PathPrefix: "/contentful", StripPrefix: "/contentful", Namespace: "web", Service: "contentful", Port: 80},
+		{PathPrefix: "/stores", Namespace: "cdn", Service: "stores", Port: 8080},
+		{Namespace: "web", Service: "frontend", Port: 80},
+	}
+	if !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends:\n got %+v\nwant %+v", res.Backends, want)
+	}
+	if len(res.Manual) != 1 || !strings.Contains(res.Manual[0].Reason, `Exact "/ping"`) {
+		t.Fatalf("manual = %v", manualReasons(res))
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), "RequestHeaderModifier ignored") {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+}
+
+func TestIngressTranslation(t *testing.T) {
+	res := find(t, newFake(t), "ing.example.test")
+	want := []Backend{
+		{Namespace: "web", Service: "frontend", Port: 80},
+		{PathPrefix: "/admin", Namespace: "web", Service: "api", Port: 8080},
+	}
+	if len(res.Manual) != 0 || !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends:\n got %+v\nwant %+v\nmanual %v", res.Backends, want, manualReasons(res))
+	}
+	res = find(t, newFake(t), "rw.example.test")
+	if len(res.Manual) != 1 || !strings.Contains(res.Manual[0].Reason, "rewrite-target") {
+		t.Fatalf("manual = %v", manualReasons(res))
+	}
+}
+
+func TestMissingCRDFallsThrough(t *testing.T) {
+	k := newFake(t)
+	k.errs["virtualservices.networking.istio.io"] = `error: the server doesn't have a resource type "virtualservices"`
+	k.errs["httproutes.gateway.networking.k8s.io"] = `error: the server doesn't have a resource type "httproutes"`
+	res := find(t, k, "ing.example.test")
+	if len(res.Routes) != 1 || res.Routes[0].Kind != "Ingress" {
+		t.Fatalf("routes = %+v", res.Routes)
+	}
+	if len(res.Notes) != 2 {
+		t.Fatalf("notes = %v", res.Notes)
+	}
+}
+
+func TestAuthErrorIsNotNotFound(t *testing.T) {
+	for _, stderr := range []string{
+		`Error from server (Forbidden): virtualservices.networking.istio.io is forbidden: User "u" cannot list resource`,
+		`error: You must be logged in to the server (Unauthorized)`,
+		`Unable to connect to the server: dial tcp 10.0.0.1:443: i/o timeout`,
+	} {
+		k := newFake(t)
+		k.errs["virtualservices.networking.istio.io"] = stderr
+		_, err := Find(context.Background(), k, Options{Context: "ctx"}, "ing.example.test")
+		if err == nil || errors.Is(err, ErrNoRoute) || !strings.Contains(err.Error(), stderr) {
+			t.Errorf("stderr %q: err = %v", stderr, err)
+		}
+	}
+}
+
+func TestNoRoute(t *testing.T) {
+	_, err := Find(context.Background(), newFake(t), Options{Context: "ctx"}, "nothing.example.test")
+	if !errors.Is(err, ErrNoRoute) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestNamespaceScopesTheSearch(t *testing.T) {
+	k := newFake(t)
+	if _, err := Find(context.Background(), k, Options{Context: "ctx", Namespace: "web"}, "shop.example.test"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(k.calls[0], "-n web") || strings.Contains(k.calls[0], "-A") ||
+		!strings.Contains(k.calls[0], "--context=ctx") {
+		t.Fatalf("first call = %q", k.calls[0])
+	}
+}
+
+func TestIstioHost(t *testing.T) {
+	cases := []struct {
+		in, svc, ns string
+		ok          bool
+	}{
+		{"api", "api", "def", true},
+		{"api.other", "api", "other", true},
+		{"api.other.svc", "api", "other", true},
+		{"api.other.svc.cluster.local", "api", "other", true},
+		{"api.other.svc.cluster.local.", "api", "other", true},
+		{"api.example.com.au", "", "", false},
+		{"*.local", "", "", false},
+	}
+	for _, c := range cases {
+		svc, ns, ok := istioHost(c.in, "def")
+		if svc != c.svc || ns != c.ns || ok != c.ok {
+			t.Errorf("istioHost(%q) = %q %q %v", c.in, svc, ns, ok)
+		}
+	}
+}
