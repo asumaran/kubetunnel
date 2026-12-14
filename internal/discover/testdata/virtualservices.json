@@ -470,7 +470,7 @@
             "rewrite": {
               "uriRegexRewrite": {
                 "match": "^/v1(.*)$",
-                "rewrite": "\\1"
+                "rewrite": "/x\\1"
               }
             },
             "route": [
@@ -630,6 +630,167 @@
               {
                 "destination": {
                   "host": "api"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.istio.io/v1beta1",
+      "kind": "VirtualService",
+      "metadata": {
+        "name": "rgx",
+        "namespace": "web"
+      },
+      "spec": {
+        "hosts": [
+          "rgx.example.test"
+        ],
+        "gateways": [
+          "istio-system/public"
+        ],
+        "http": [
+          {
+            "name": "strip",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^/api(.*)$"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ],
+            "rewrite": {
+              "uriRegexRewrite": {
+                "match": "^/api(.*)$",
+                "rewrite": "\\1"
+              }
+            }
+          },
+          {
+            "name": "strip-slash",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/static\\/(.*)$"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ],
+            "rewrite": {
+              "uriRegexRewrite": {
+                "match": "^\\/static\\/(.*)$",
+                "rewrite": "/\\1"
+              }
+            }
+          },
+          {
+            "name": "plain",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/a\\/b\\/(c)(.*)"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          },
+          {
+            "name": "noop",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/docs\\/(guide)(.*)"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ],
+            "rewrite": {
+              "uriRegexRewrite": {
+                "match": "^/v[0-9]+[a-zA-Z0-9]*(.*)$",
+                "rewrite": "\\1"
+              }
+            }
+          },
+          {
+            "name": "version",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/v2\\/(orders)(.*)"
+                }
+              }
+            ],
+            "rewrite": {
+              "uriRegexRewrite": {
+                "match": "^/v[0-9]+[a-zA-Z0-9]*(.*)$",
+                "rewrite": "\\1"
+              }
+            },
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          },
+          {
+            "name": "optional",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/en(\\/shop\\/[a-z]*)?\\/(cart)(.*)"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
+                }
+              }
+            ]
+          },
+          {
+            "name": "class",
+            "match": [
+              {
+                "uri": {
+                  "regex": "^\\/x\\/(id\\/[0-9]+\\/y)(.*)"
+                }
+              }
+            ],
+            "route": [
+              {
+                "destination": {
+                  "host": "frontend"
                 }
               }
             ]

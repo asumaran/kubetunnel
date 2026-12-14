@@ -115,7 +115,7 @@ func TestVirtualServiceManualCases(t *testing.T) {
 	res := find(t, newFake(t), "odd.example.test")
 	reasons := strings.Join(manualReasons(res), "\n")
 	for _, want := range []string{
-		"(regex): the route matches the path by regex",
+		"(regex): the route matches the path by regex \"^/r/[0-9]+\" (not a literal prefix",
 		"(canary): the route splits traffic across 2 destinations",
 		"(by-header): the route matches on headers",
 		"(exact): the route matches the exact path \"/health\"",
@@ -173,7 +173,7 @@ func TestVirtualServicesMergeWhenDisjoint(t *testing.T) {
 func TestRewriteReasons(t *testing.T) {
 	reasons := strings.Join(manualReasons(find(t, newFake(t), "rx.example.test")), "\n")
 	for _, want := range []string{
-		"(regex-rewrite): the route rewrites the path with a regex",
+		`(regex-rewrite): the route rewrites the path with a regex (uriRegexRewrite "^/v1(.*)$" -> "/x\\1")`,
 		`(authority): the route rewrites the authority to "api.web.svc.cluster.local"`,
 	} {
 		if !strings.Contains(reasons, want) {
@@ -345,5 +345,103 @@ func TestServiceReadErrorStopsDiscovery(t *testing.T) {
 	_, err := Find(context.Background(), k, Options{Context: "ctx"}, "shop.example.test")
 	if err == nil || errors.Is(err, ErrNoRoute) || !strings.Contains(err.Error(), "Forbidden") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRegexPrefix(t *testing.T) {
+	for _, c := range []struct {
+		expr, want string
+		ok         bool
+	}{
+		{`^/api(.*)$`, "/api", true},
+		{`/api(.*)`, "/api", true},
+		{`^/api.*`, "/api", true},
+		{`^/api/.*$`, "/api/", true},
+		{`^\/a\/b\/(c)(.*)`, "/a/b/c", true},
+		{`^\/a\/(b\/c)(.*)`, "/a/b/c", true},
+		{`^\/a\.json(.*)`, "/a.json", true},
+		{`^/api`, "", false},                    // exact, no tail
+		{`^/api(.*)/x`, "", false},              // something after the tail
+		{`^/r/[0-9]+`, "", false},               // class
+		{`^/r/[0-9]+(.*)`, "", false},           // class in the literal
+		{`^/en(/shop/[a-z]*)?/(.*)`, "", false}, // optional group
+		{`^/(a|b)(.*)`, "", false},              // alternation
+		{`(?i)^/api(.*)`, "", false},            // case folding
+		{`^api(.*)`, "", false},                 // not a path
+		{`^/a.c(.*)`, "", false},                // unescaped dot
+		{`^/api(.+)`, "", false},                // needs at least one more char
+		{`([`, "", false},
+	} {
+		got, ok := regexPrefix(c.expr)
+		if got != c.want || ok != c.ok {
+			t.Errorf("regexPrefix(%q) = %q, %v; want %q, %v", c.expr, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestRegexStrip(t *testing.T) {
+	for _, c := range []struct {
+		prefix, match, rewrite string
+		strip                  string
+		noop                   bool
+		bad                    string
+	}{
+		{"/api", `^/api(.*)$`, `\1`, "/api", false, ""},
+		{"/api", `^/api(.*)`, `\1`, "/api", false, ""},
+		{"/api/", `^/api/(.*)$`, `/\1`, "/api", false, ""},
+		{"/api", `^\/api\/(.*)$`, `/\1`, "/api", false, ""},
+		{"/api", `^/(api)(.*)$`, `\2`, "", false, "rewrites the path with a regex"}, // literal in a group: not read
+		{"/api", `^/api(.*)$`, `/\1`, "", false, "rewrites the path with a regex"},  // would give //x
+		{"/api/", `^/api/(.*)$`, `\1`, "", false, "rewrites the path with a regex"}, // would give x
+		{"/api", `^/api(.*)$`, `\2`, "", false, "rewrites the path with a regex"},
+		{"/api/v1", `^/api(.*)$`, `\1`, "/api", false, ""}, // strips a leading segment of the route
+		{"/api", `^/v1(.*)$`, `\1`, "", true, ""},          // never fires on /api
+		{"/api", `/api(.*)`, `\1`, "", false, "not anchored"},
+		{"/docs/guide", `^/v[0-9]+[a-zA-Z0-9]*(.*)$`, `\1`, "", true, ""},
+		{"/docs/guide", `^/d[0-9]+(.*)$`, `\1`, "", true, ""},
+		{"/d1/guide", `^/d[0-9]+(.*)$`, `\1`, "/d1", false, ""}, // drops the first segment
+		{"/v2/a/b", `^/v[0-9]+[a-zA-Z0-9]*(.*)$`, `\1`, "/v2", false, ""},
+		{"/v2", `^/v[0-9]+[a-zA-Z0-9]*(.*)$`, `\1`, "/v2", false, ""},
+		{"/v2x/a", `^/v[0-9]+(.*)$`, `\1`, "", false, "rewrites the path with a regex"},    // stops mid-segment
+		{"/v2/a", `^/v[0-9/]+(.*)$`, `\1`, "", false, "rewrites the path with a regex"},    // class takes "/"
+		{"/v2/a", `^/v.+?(.*)$`, `\1`, "", false, "rewrites the path with a regex"},        // any char
+		{"/v2/a", `^/v[0-9]+(.*)$`, `/\1`, "", false, "rewrites the path with a regex"},    // would give //a
+		{"/v2/a", `^/v[0-9]+(.*)$`, `\2`, "", false, "rewrites the path with a regex"},     // wrong group
+		{"/V2/a", `(?i)^/v[0-9]+(.*)$`, `\1`, "", false, "rewrites the path with a regex"}, // case folding
+		{"/docs", `^/doc(s|x)(.*)$`, `\2`, "", false, "rewrites the path with a regex"},    // cannot read it
+		{"", `^/v[0-9]+(.*)$`, `\1`, "", false, "rewrites the path with a regex"},          // catch-all
+	} {
+		raw, _ := json.Marshal(map[string]string{"match": c.match, "rewrite": c.rewrite})
+		strip, noop, why := regexStrip(c.prefix, raw)
+		if strip != c.strip || noop != c.noop || (c.bad == "") != (why == "") || !strings.Contains(why, c.bad) {
+			t.Errorf("regexStrip(%q, %q -> %q) = %q, %v, %q", c.prefix, c.match, c.rewrite, strip, noop, why)
+		}
+	}
+}
+
+func TestRegexRoutesTranslate(t *testing.T) {
+	res := find(t, newFake(t), "rgx.example.test")
+	want := []Backend{
+		{PathPrefix: "/api", StripPrefix: "/api", Namespace: "web", Service: "frontend", Port: 80},
+		{PathPrefix: "/static", StripPrefix: "/static", Namespace: "web", Service: "frontend", Port: 80},
+		{PathPrefix: "/a/b/c", Namespace: "web", Service: "frontend", Port: 80},
+		{PathPrefix: "/docs/guide", Namespace: "web", Service: "frontend", Port: 80},
+		{PathPrefix: "/v2/orders", StripPrefix: "/v2", Namespace: "web", Service: "frontend", Port: 80},
+	}
+	if !reflect.DeepEqual(res.Backends, want) {
+		t.Fatalf("backends:\n got %+v\nwant %+v", res.Backends, want)
+	}
+	reasons := strings.Join(manualReasons(res), "\n")
+	if len(res.Manual) != 2 || !strings.Contains(reasons, "(optional)") || !strings.Contains(reasons, "(class)") {
+		t.Fatalf("manual = %s", reasons)
+	}
+	notes := strings.Join(res.Notes, "\n")
+	for _, n := range []string{
+		`Istio prefix "/api" also matches /api<more>`,
+		`uriRegexRewrite never matches a path under "/docs/guide"`,
+	} {
+		if !strings.Contains(notes, n) {
+			t.Errorf("missing note %q in:\n%s", n, notes)
+		}
 	}
 }

@@ -113,6 +113,7 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 		}
 
 		var prefixes []string // raw prefixes; "" is "every path"
+		fromRegex := map[string]bool{}
 		bad := ""
 		if len(h.Match) == 0 {
 			prefixes = []string{""}
@@ -135,7 +136,13 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 			}
 			switch {
 			case sm.Regex != nil:
-				bad = fmt.Sprintf("the route matches the path by regex %q", *sm.Regex)
+				p, ok := regexPrefix(*sm.Regex)
+				if !ok {
+					bad = fmt.Sprintf("the route matches the path by regex %q (not a literal prefix followed by .*)", *sm.Regex)
+					break
+				}
+				prefixes = append(prefixes, p)
+				fromRegex[p] = true
 			case sm.Exact != nil:
 				bad = fmt.Sprintf("the route matches the exact path %q (kubetunnel matches prefixes)", *sm.Exact)
 			case sm.Prefix != nil && *sm.Prefix != "" && !strings.HasPrefix(*sm.Prefix, "/"):
@@ -152,8 +159,8 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 				t.note("%s %s/%s %s: ignoreUriCase not replayed (kubetunnel matches paths case-sensitively)", t.kind, t.meta.Namespace, t.meta.Name, rule)
 			}
 		}
-		if bad == "" && h.Rewrite != nil && !isEmptyJSON(h.Rewrite.URIRegexRewrite) {
-			bad = "the route rewrites the path with a regex (uriRegexRewrite)"
+		if bad == "" && h.Rewrite != nil && h.Rewrite.URI != "" && !isEmptyJSON(h.Rewrite.URIRegexRewrite) {
+			bad = "the route sets both rewrite.uri and uriRegexRewrite"
 		}
 		if bad != "" {
 			t.manual(rule, bad)
@@ -183,7 +190,21 @@ func (t *translator) virtualService(raw json.RawMessage, host string) {
 				t.note("%s %s/%s %s: Istio prefix %q also matches %s<more> (e.g. %sx); kubetunnel matches %s and %s/... only",
 					t.kind, t.meta.Namespace, t.meta.Name, rule, p, p, p, p, p)
 			}
-			strip, err := stripFor(p, rewriteURI(h))
+			var strip, err string
+			switch {
+			case h.Rewrite != nil && !isEmptyJSON(h.Rewrite.URIRegexRewrite):
+				var noop bool
+				strip, noop, err = regexStrip(p, h.Rewrite.URIRegexRewrite)
+				if noop {
+					t.note("%s %s/%s %s: uriRegexRewrite never matches a path under %q, so it is not replayed", t.kind, t.meta.Namespace, t.meta.Name, rule, displayPrefix(p))
+				}
+			case fromRegex[p] && rewriteURI(h) != "":
+				// With a regex match, Istio's rewrite.uri replaces the
+				// whole path, which strip_prefix cannot do.
+				err = fmt.Sprintf("the route rewrites the whole path to %q (regex match)", rewriteURI(h))
+			default:
+				strip, err = stripFor(p, rewriteURI(h))
+			}
 			if err != "" {
 				t.manual(rule, err)
 				continue

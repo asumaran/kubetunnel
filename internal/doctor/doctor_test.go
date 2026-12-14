@@ -296,3 +296,40 @@ func TestRunningTunnelIsNotTargetGone(t *testing.T) {
 	w.daemon.tunnels[0].LastError = `kubectl exited: exit status 1: Error from server (NotFound): services "a" not found`
 	expect(t, w.run(t, "a.example.test"), TunneledOK)
 }
+
+func TestAuthRequiredSuggestsLogin(t *testing.T) {
+	w := newWorld()
+	w.hosts = block("127.0.0.1\ta.example.test")
+	w.running("a")
+	w.daemon.tunnels[0].State = supervisor.StateAuthRequired
+	login := "cloud-cli auth login && tunnelctl resume"
+	deps := func(sock string) Deps {
+		return Deps{
+			Daemon:       w.daemon,
+			LookupSystem: func(context.Context, string) ([]string, error) { return nil, nil },
+			ReadFile:     func(string) ([]byte, error) { return []byte(w.hosts), nil },
+			LoadConfig: func(string) (*config.Config, error) {
+				return &config.Config{Notifications: config.NotificationsConfig{OnAuthRequiredClick: login}}, nil
+			},
+			CLI: CLI{Socket: sock},
+		}
+	}
+	r, err := Run(context.Background(), deps(DefaultSocket), "a.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Verdict != AuthRequired || len(r.Next) != 1 || r.Next[0] != login {
+		t.Fatalf("default socket: verdict %s next %q", r.Verdict, r.Next)
+	}
+	// An alternate daemon needs its own resume after the login.
+	r, _ = Run(context.Background(), deps("/tmp/alt/kt.sock"), "a.example.test")
+	if len(r.Next) != 2 || r.Next[0] != login || r.Next[1] != "tunnelctl --socket /tmp/alt/kt.sock resume" {
+		t.Fatalf("alt socket: next %q", r.Next)
+	}
+	// Without a configured command: the reason says how, next resumes.
+	login = ""
+	r, _ = Run(context.Background(), deps(DefaultSocket), "a.example.test")
+	if len(r.Next) != 1 || r.Next[0] != "tunnelctl resume" || !strings.Contains(r.Reason, "on_auth_required_click") {
+		t.Fatalf("no login: next %q reason %q", r.Next, r.Reason)
+	}
+}

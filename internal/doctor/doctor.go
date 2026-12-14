@@ -61,6 +61,9 @@ type Deps struct {
 
 // Report is everything doctor found.
 type Report struct {
+	// loginCmd is notifications.on_auth_required_click from the config.
+	loginCmd string
+
 	Host string `json:"host"`
 	URL  string `json:"url"`
 
@@ -227,10 +230,13 @@ func Run(ctx context.Context, deps Deps, arg string) (*Report, error) {
 
 	// Discovery rule.
 	if deps.LoadConfig != nil && configPath != "" {
-		if cfg, err := deps.LoadConfig(configPath); err == nil && cfg.ValidateDiscovery() == nil {
-			if rule := cfg.DiscoveryFor(host); rule != nil {
-				r.Discovery = &DiscoveryFacts{Suffix: rule.Suffix, KubeContext: rule.KubeContext}
+		if cfg, err := deps.LoadConfig(configPath); err == nil {
+			if cfg.ValidateDiscovery() == nil {
+				if rule := cfg.DiscoveryFor(host); rule != nil {
+					r.Discovery = &DiscoveryFacts{Suffix: rule.Suffix, KubeContext: rule.KubeContext}
+				}
 			}
+			r.loginCmd = strings.TrimSpace(cfg.Notifications.OnAuthRequiredClick)
 		}
 	}
 
@@ -446,8 +452,21 @@ func decide(r *Report, cli CLI) {
 	}
 	for _, t := range r.Tunnels {
 		if t.State == string(supervisor.StateAuthRequired) {
-			set(AuthRequired, fmt.Sprintf("the credentials of kube context %s are rejected; tunnel %s is paused until you log in again", t.KubeContext, t.Name),
-				cli.Resume())
+			reason := fmt.Sprintf("the credentials of kube context %s are rejected; tunnel %s is paused until you log in again", t.KubeContext, t.Name)
+			// The login itself depends on the context's credential
+			// helper; the config's notification command is the user's
+			// own answer. Without it, only the resume can be suggested.
+			next := []string{}
+			if r.loginCmd != "" {
+				next = append(next, r.loginCmd)
+			} else {
+				reason += " (log in with the credential helper of that context; set notifications.on_auth_required_click to have doctor suggest the command)"
+			}
+			// The login command resumes the default daemon only.
+			if !strings.Contains(r.loginCmd, "tunnelctl resume") || (cli.Socket != "" && cli.Socket != DefaultSocket) {
+				next = append(next, cli.Resume())
+			}
+			set(AuthRequired, reason, next...)
 			return
 		}
 	}

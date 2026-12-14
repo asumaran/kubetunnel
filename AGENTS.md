@@ -147,7 +147,7 @@ redirects followed. It ends with `verdict`, `reason` and `next` (commands):
 |---|---|---|
 | `tunneled_ok` | tunnels Running, host in the daemon's hosts file, `front_probe` answered by the service; with `/etc/hosts` also `system_probe.remote_ip` loopback | none |
 | `tunnel_not_ready` | a tunnel is not `Running`, the hosts entry is not written yet, or the front answered with its own 404/502/503 | `tunnelctl logs ...` or `tunnelctl reload` |
-| `auth_required` | the kube context's credentials are rejected; the tunnel is paused | log in again, then `tunnelctl resume` |
+| `auth_required` | the kube context's credentials are rejected; the tunnel is paused | `notifications.on_auth_required_click` from the config (the user's login command), plus `tunnelctl resume` when that command does not resume this daemon; without it only `tunnelctl resume`, and `reason` says to log in first |
 | `stale_hosts_entry` | the hosts file maps the host to 127.0.0.1 with no tunnel, or a line points it elsewhere and wins over the block | `tunnelctl open <url>` (or edit the line outside the block) |
 | `not_tunneled` | no tunnel serves the host (or the path), or the system resolves it elsewhere despite the hosts entry | `tunnelctl open <url>`; DNS cache flush |
 | `suffix_not_allowed` | the daemon may not map this host | `sudo tunnelctl allow-suffix <.suffix>` then `tunnelctl open <url>` |
@@ -177,12 +177,19 @@ reached a public load balancer is reported as facts (`remote_ip`, `via`,
    when their paths do not overlap. `--service/--port` skip discovery.
 4. Translation: one tunnel per path prefix (prefix `/` is the catch-all), a
    prefix rewrite to `/` becomes `strip_prefix`, named or omitted ports are
-   read from the Service. Istio matches prefixes as plain strings and
+   read from the Service. A regex path that is a literal followed by `.*`
+   (`^/api(.*)$`, `^\/a\/(b)(.*)`; anchors and groups do not matter, Istio
+   matches the whole path) is that prefix. A `uriRegexRewrite` becomes
+   `strip_prefix` when it is `^/api(.*)$` -> `\1` (or `^/api/(.*)$` ->
+   `/\1`) on that same prefix, or `^/<head>(.*)$` -> `\1` where `<head>`
+   cannot match `/` and, on the route prefix, stops at a `/` (e.g.
+   `^/v[0-9]+(.*)$` on `/v2/orders` strips `/v2`); one that provably never
+   matches the route prefix is ignored with a `notes` line. Istio matches prefixes as plain strings and
    kubetunnel as whole path segments: a prefix without a trailing `/` gets a
    `notes` line, and a path an earlier, shorter prefix takes only as a string
-   is manual. Regex or exact paths, weights, header, `gateways` or `port`
-   matches,
-   redirects, regex or authority rewrites, subsets, overlapping
+   is manual. Other regex paths (classes, optional groups, alternation),
+   exact paths, weights, header, `method`, `gateways` or `port` matches,
+   redirects, other regex rewrites, authority rewrites, subsets, overlapping
    VirtualServices, and a Service without selector end as exit 3,
    `action: manual`, with a `manual` list (`reason`, `kind`, `namespace`,
    `name`, `rule`, `object`); nothing is written. Decide, then rerun with
