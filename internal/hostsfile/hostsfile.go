@@ -44,7 +44,10 @@ func Install(path string, hostnames []string) error {
 	}
 
 	newBlock := buildBlock(hostnames)
-	out := replaceOrAppendBlock(existing, newBlock)
+	out, err := replaceOrAppendBlock(existing, newBlock)
+	if err != nil {
+		return err
+	}
 	if bytes.Equal(existing, out) {
 		return nil
 	}
@@ -60,7 +63,10 @@ func Uninstall(path string) error {
 	if err != nil {
 		return fmt.Errorf("read hosts: %w", err)
 	}
-	out := removeBlock(existing)
+	out, err := removeBlock(existing)
+	if err != nil {
+		return err
+	}
 	if bytes.Equal(existing, out) {
 		return nil
 	}
@@ -119,6 +125,9 @@ func Block(path string) ([]string, error) {
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read hosts: %w", err)
+	}
 	return out, nil
 }
 
@@ -129,12 +138,17 @@ type Plan struct {
 	Added   []string // in Block, not in the current block
 	Removed []string // in the current block, not in Block
 	Skipped []string // in the config, not allowed and not already present
+	// Stale are hostnames gone from the config but kept because they are
+	// outside the allowlist: the daemon never touches an entry it could not
+	// have added (`sudo tunnelctl install` removes them).
+	Stale []string
 }
 
 // Desired computes the managed block for a reload: every config hostname the
 // allowlist permits, plus those already in the block that are still in the
-// config (a `sudo tunnelctl install` approved them). Hostnames no longer in
-// the config are dropped. A hostname outside the allowlist is never added.
+// config (a `sudo tunnelctl install` approved them). Allowed hostnames no
+// longer in the config are dropped; others stay (Stale). A hostname outside
+// the allowlist is never added nor removed.
 func Desired(configHosts, current []string, allowed func(string) bool) Plan {
 	inCurrent := map[string]bool{}
 	for _, h := range current {
@@ -161,9 +175,15 @@ func Desired(configHosts, current []string, allowed func(string) bool) Plan {
 	}
 	for _, h := range current {
 		h = dnsname.Normalize(h)
-		if !inBlock[h] {
+		if inBlock[h] {
+			continue
+		}
+		inBlock[h] = true // report each once
+		if allowed(h) {
 			p.Removed = append(p.Removed, h)
-			inBlock[h] = true // report each once
+		} else {
+			p.Block = append(p.Block, h)
+			p.Stale = append(p.Stale, h)
 		}
 	}
 	return p
@@ -185,12 +205,14 @@ func hasBlock(data []byte) bool {
 	return bytes.Contains(data, []byte(BeginMarker)) && bytes.Contains(data, []byte(EndMarker))
 }
 
-func replaceOrAppendBlock(data, block []byte) []byte {
+// replaceOrAppendBlock fails rather than return a partial file when a line
+// cannot be read (e.g. longer than 1 MiB): the result replaces the hosts file.
+func replaceOrAppendBlock(data, block []byte) ([]byte, error) {
 	if !hasBlock(data) {
 		if len(data) > 0 && data[len(data)-1] != '\n' {
 			data = append(data, '\n')
 		}
-		return append(data, block...)
+		return append(data, block...), nil
 	}
 	var out bytes.Buffer
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -214,15 +236,18 @@ func replaceOrAppendBlock(data, block []byte) []byte {
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read hosts: %w", err)
+	}
 	if !written {
 		out.Write(block)
 	}
-	return out.Bytes()
+	return out.Bytes(), nil
 }
 
-func removeBlock(data []byte) []byte {
+func removeBlock(data []byte) ([]byte, error) {
 	if !hasBlock(data) {
-		return data
+		return data, nil
 	}
 	var out bytes.Buffer
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -243,7 +268,10 @@ func removeBlock(data []byte) []byte {
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
-	return bytes.TrimRight(out.Bytes(), "\n")
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read hosts: %w", err)
+	}
+	return bytes.TrimRight(out.Bytes(), "\n"), nil
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {

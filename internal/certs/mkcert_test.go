@@ -177,3 +177,63 @@ func TestEnsureDirCreatesNested(t *testing.T) {
 		t.Fatalf("dir not created: %v", err)
 	}
 }
+
+func needMkcert(t *testing.T) {
+	t.Helper()
+	if err := Ensure(); err != nil {
+		t.Skip("mkcert not installed")
+	}
+	// A throwaway CA: never touch the user's real mkcert CA.
+	t.Setenv("CAROOT", t.TempDir())
+}
+
+func TestIssueReusesUsablePair(t *testing.T) {
+	dir := t.TempDir()
+	writeSelfSigned(t, dir, "a.example.test")
+	c, issued, err := Issue(dir, dir, "A.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issued || leafName(t, c) != "a.example.test" {
+		t.Fatalf("issued=%v name=%s", issued, leafName(t, c))
+	}
+}
+
+func TestIssueRegeneratesWrongPairAndIgnoresSymlinks(t *testing.T) {
+	needMkcert(t)
+	dir := t.TempDir()
+	// A pair for another hostname under this hostname's file names.
+	c, k := writeSelfSigned(t, dir, "other.example.test")
+	if err := os.Rename(c, filepath.Join(dir, "a.example.test.pem")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(k, filepath.Join(dir, "a.example.test-key.pem")); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink planted at the second hostname's cert path, pointing outside.
+	outside := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(outside, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "b.example.test.pem")); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"a.example.test", "b.example.test"} {
+		got, issued, err := Issue(dir, dir, h)
+		if err != nil {
+			t.Fatalf("%s: %v", h, err)
+		}
+		if !issued || leafName(t, got) != h {
+			t.Fatalf("%s: issued=%v name=%s", h, issued, leafName(t, got))
+		}
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep me" {
+		t.Fatal("Issue wrote through a symlink")
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "b.example.test.pem")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("symlink not replaced by a regular file: %v", err)
+	}
+	if fi, _ := os.Stat(filepath.Join(dir, "b.example.test-key.pem")); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode %v", fi.Mode().Perm())
+	}
+}

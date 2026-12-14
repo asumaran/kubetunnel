@@ -96,6 +96,11 @@ func statusCmd() *cobra.Command {
 	return c
 }
 
+func statErr(path string) error {
+	_, err := os.Lstat(path)
+	return err
+}
+
 func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetEscapeHTML(false) // keep "&&" in fix commands readable
@@ -199,7 +204,10 @@ func reloadCmd() *cobra.Command {
 		Long: `Re-read the config (and tunnels.d) and apply it without restarting
 unchanged tunnels. New hostnames get a certificate, and, when their suffix is in
 the root-owned allowlist (see allow-suffix), an entry in the hosts file.
-Hostnames removed from the config leave the hosts file.`,
+Hostnames removed from the config leave the hosts file when their suffix is
+allowed; the daemon never adds nor removes any other entry (those show as
+"stale" until sudo tunnelctl install). Without an allowlist the hosts file is
+left alone.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resp, err := client().Reload()
 			if err != nil {
@@ -229,6 +237,9 @@ func printReload(r *control.ReloadResponse) {
 	}
 	for _, h := range r.Hosts.Removed {
 		fmt.Printf("  hosts   - %s\n", h)
+	}
+	for _, h := range r.Hosts.Stale {
+		fmt.Printf("  hosts   stale %s: no longer configured, outside the allowlist (sudo tunnelctl install removes it)\n", h)
 	}
 	for _, s := range r.Hosts.Skipped {
 		fmt.Printf("  hosts   skipped %s: %s\n", s.Hostname, s.Reason)
@@ -281,9 +292,19 @@ Nothing restarts: the daemon re-reads the file on every reload.
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if list {
-				l := allowlist.Load(file)
+				// Judge the file as the daemon will: the installed daemon
+				// runs as root, so only root may own the default file. A
+				// custom --file is for a daemon run as this user.
+				trusted := os.Geteuid()
+				if file == allowlist.DefaultPath {
+					trusted = 0
+				}
+				l := allowlist.LoadAs(file, trusted)
 				if !l.Valid {
 					fmt.Printf("%s: ignored by the daemon (%s)\n", file, l.Reason)
+					if file == allowlist.DefaultPath && !os.IsNotExist(statErr(file)) {
+						fmt.Println("  repair it with: sudo tunnelctl allow-suffix <.suffix> (rewrites it root-owned, mode 0644)")
+					}
 					return nil
 				}
 				for _, s := range l.Suffixes {
@@ -325,10 +346,25 @@ Nothing restarts: the daemon re-reads the file on every reload.
 				fmt.Printf("%s was not in %s\n", suffix, file)
 				return nil
 			case !remove && found:
-				fmt.Printf("%s is already allowed in %s\n", suffix, file)
-				return nil
+				// Rewrite anyway: this is also how a file with the wrong
+				// owner or mode (which the daemon ignores) gets repaired.
+				fmt.Printf("%s is already in %s; rewriting the file\n", suffix, file)
 			case !remove:
 				next = append(next, suffix)
+			}
+			if file == allowlist.DefaultPath && os.Geteuid() == 0 {
+				// The directory must be root's too, or its owner could
+				// swap the file.
+				dir := filepath.Dir(file)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return err
+				}
+				if err := os.Lchown(dir, 0, 0); err != nil {
+					return err
+				}
+				if err := os.Chmod(dir, 0o755); err != nil {
+					return err
+				}
 			}
 			if err := allowlist.Write(file, next); err != nil {
 				return fmt.Errorf("write %s: %w", file, err)

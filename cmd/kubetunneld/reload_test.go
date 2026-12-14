@@ -34,6 +34,25 @@ func (fakeExecer) Command(ctx context.Context, t config.Tunnel) *exec.Cmd {
 		fmt.Sprintf("printf 'Forwarding from 127.0.0.1:%d\\n'; sleep 60", t.LocalPort))
 }
 
+// fakeIssue stands in for certs.Issue: it serves a self-signed pair from
+// certDir, generating it when missing, without mkcert.
+func fakeIssue(certDir, ownerRef, hostname string) (*tls.Certificate, bool, error) {
+	c := filepath.Join(certDir, hostname+".pem")
+	k := filepath.Join(certDir, hostname+"-key.pem")
+	issued := false
+	if _, err := os.Stat(c); err != nil {
+		if _, _, err := selfSigned(certDir, hostname); err != nil {
+			return nil, false, err
+		}
+		issued = true
+	}
+	pair, err := tls.LoadX509KeyPair(c, k)
+	if err != nil {
+		return nil, false, err
+	}
+	return &pair, issued, nil
+}
+
 func selfSigned(certDir, hostname string) (string, string, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -114,20 +133,23 @@ func newEnv(t *testing.T, tunnels string, allow string) *env {
 		configPath: e.cfgPath,
 		hostsFile:  e.hostsFile,
 		allowFile:  e.allowFile,
+		certDir:    cfg.TLS.CertDir,
+		listenAddr: cfg.TLS.ListenAddr,
+		socket:     cfg.Control.Socket,
 		cfg:        cfg,
 		logger:     logger,
 		loader:     certs.NewLoader(),
 		shutdown:   cancel,
-		issueCert:  selfSigned,
+		issueCert:  fakeIssue,
 		flushDNS:   func() { e.flushes.Add(1) },
 	}
-	d.syncCerts(cfg)
+	certsRes := d.syncCerts(cfg)
 	d.sup = supervisor.New(logger, fakeExecer{})
 	d.prx = proxy.New("127.0.0.1:0", logger, d.sup, d.loader)
 	if err := d.prx.Update(cfg.Tunnels); err != nil {
 		t.Fatal(err)
 	}
-	d.syncHosts(cfg)
+	d.syncHosts(cfg, certsRes)
 	if err := d.sup.Start(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -138,9 +160,11 @@ func newEnv(t *testing.T, tunnels string, allow string) *env {
 
 func (e *env) writeConfig(t *testing.T, tunnels string) {
 	t.Helper()
-	body := fmt.Sprintf("tls:\n  cert_dir: %s\n  listen_addr: 127.0.0.1:0\ntunnels:\n%s", filepath.Join(e.dir, "certs"), tunnels)
+	head := fmt.Sprintf("tls:\n  cert_dir: %s\n  listen_addr: 127.0.0.1:0\ncontrol:\n  socket: %s\n",
+		filepath.Join(e.dir, "certs"), filepath.Join(e.dir, "kt.sock"))
+	body := head + "tunnels:\n" + tunnels
 	if tunnels == "" {
-		body = fmt.Sprintf("tls:\n  cert_dir: %s\ntunnels: []\n", filepath.Join(e.dir, "certs"))
+		body = head + "tunnels: []\n"
 	}
 	if err := os.WriteFile(e.cfgPath, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -206,11 +230,12 @@ func TestReloadEndToEnd(t *testing.T) {
 	if len(resp.Hosts.Skipped) != 1 || resp.Hosts.Skipped[0].Hostname != "b.other.test" {
 		t.Fatalf("skipped = %+v", resp.Hosts.Skipped)
 	}
-	wantFix := "sudo tunnelctl allow-suffix .other.test --file " + e.allowFile + " && tunnelctl reload"
+	wantFix := "sudo tunnelctl allow-suffix .other.test --file " + e.allowFile +
+		" && tunnelctl --socket " + filepath.Join(e.dir, "kt.sock") + " reload"
 	if resp.Hosts.Skipped[0].Fix != wantFix {
 		t.Fatalf("fix = %q, want %q", resp.Hosts.Skipped[0].Fix, wantFix)
 	}
-	if strings.Join(resp.Certs.Issued, ",") != "a.example.test,b.other.test" {
+	if strings.Join(resp.Certs.Issued, ",") != "a.example.test,b.other.test" || len(resp.Certs.Loaded) != 0 {
 		t.Fatalf("certs issued = %v", resp.Certs.Issued)
 	}
 	h := e.hosts(t)
@@ -236,6 +261,9 @@ func TestReloadEndToEnd(t *testing.T) {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if before.State != supervisor.StateRunning || before.PID == 0 {
+		t.Fatalf("base never reached Running: %+v", before)
 	}
 
 	// Remove the tunnels.d file: its hostnames leave the hosts file and the
@@ -329,6 +357,9 @@ func TestReloadWithoutAllowlistLeavesHostsAlone(t *testing.T) {
 		t.Fatal("flushed DNS without a change")
 	}
 	info := e.d.Info()
+	if info.Socket != filepath.Join(e.dir, "kt.sock") {
+		t.Fatalf("info socket = %q", info.Socket)
+	}
 	if info.Allowlist.Valid || info.HostsFile != e.hostsFile || info.AllowFile != e.allowFile ||
 		info.TunnelsDir != filepath.Join(e.dir, "tunnels.d") || info.ListenAddr != "127.0.0.1:0" {
 		t.Fatalf("info = %+v", info)
@@ -398,5 +429,63 @@ func TestReloadConcurrent(t *testing.T) {
 	wg.Wait()
 	if c := strings.Count(e.hosts(t), "# BEGIN kubetunnel"); c != 1 {
 		t.Fatalf("%d managed blocks after concurrent reloads:\n%s", c, e.hosts(t))
+	}
+}
+
+func TestReloadDoesNotPublishHostnameWithoutCert(t *testing.T) {
+	e := newEnv(t, tunnelYAML("a", "a.example.test", 39001), ".example.test\n")
+	e.d.issueCert = func(certDir, ownerRef, hostname string) (*tls.Certificate, bool, error) {
+		if hostname == "b.example.test" {
+			return nil, false, fmt.Errorf("mkcert failed")
+		}
+		return fakeIssue(certDir, ownerRef, hostname)
+	}
+	e.writeConfig(t, tunnelYAML("a", "a.example.test", 39001)+tunnelYAML("b", "b.example.test", 39002))
+	resp, err := e.d.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Certs.Errors) != 1 || strings.Contains(e.hosts(t), "b.example.test") {
+		t.Fatalf("hostname without cert published: %+v\n%s", resp, e.hosts(t))
+	}
+	if len(resp.Hosts.Skipped) != 1 || !strings.Contains(resp.Hosts.Skipped[0].Reason, "no certificate") {
+		t.Fatalf("skipped = %+v", resp.Hosts.Skipped)
+	}
+}
+
+func TestReloadKeepsStaleEntryOutsideAllowlist(t *testing.T) {
+	e := newEnv(t, tunnelYAML("a", "a.example.test", 39001), ".example.test\n")
+	block := "# BEGIN kubetunnel — managed block, do not edit\n127.0.0.1\ta.example.test\n127.0.0.1\tlegacy.other.test\n# END kubetunnel\n"
+	if err := os.WriteFile(e.hostsFile, []byte(baseHosts+block), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.writeConfig(t, "")
+	resp, err := e.d.Reload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(resp.Hosts.Removed, ",") != "a.example.test" || strings.Join(resp.Hosts.Stale, ",") != "legacy.other.test" {
+		t.Fatalf("hosts = %+v", resp.Hosts)
+	}
+	if !strings.Contains(e.hosts(t), "legacy.other.test") {
+		t.Fatalf("entry outside the allowlist was removed:\n%s", e.hosts(t))
+	}
+}
+
+func TestReloadPinsCertDir(t *testing.T) {
+	e := newEnv(t, tunnelYAML("a", "a.example.test", 39001), ".example.test\n")
+	other := filepath.Join(e.dir, "elsewhere")
+	body := fmt.Sprintf("tls:\n  cert_dir: %s\ntunnels:\n%s", other, tunnelYAML("b", "b.example.test", 39002))
+	if err := os.WriteFile(e.cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(other); !os.IsNotExist(err) {
+		t.Fatal("reload created the newly configured cert_dir")
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, "certs", "b.example.test.pem")); err != nil {
+		t.Fatalf("cert not issued in the startup cert dir: %v", err)
 	}
 }

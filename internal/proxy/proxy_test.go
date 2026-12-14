@@ -364,6 +364,14 @@ func TestProxyPathPrefixSlashIsCatchAll(t *testing.T) {
 	if err := srv.Update(cfg.Tunnels); err != nil {
 		t.Fatal(err)
 	}
+	// A fully qualified Host (trailing dot) is the same host.
+	req := httptest.NewRequest("GET", "/x", nil)
+	req.Host = "A.Example.Test.:443"
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != 200 {
+		t.Errorf("trailing-dot host: got %d", rr.Code)
+	}
 	for _, path := range []string{"/", "/catalog/api", "/x"} {
 		req := httptest.NewRequest("GET", path, nil)
 		req.Host = "a.example.test"

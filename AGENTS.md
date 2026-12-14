@@ -227,8 +227,10 @@ means the path matched no `path_prefix` and there is no catch-all.
 
 Delete its block from the config (or its file from `tunnels.d`), then
 `tunnelctl reload`. The reload unloads its cert and removes its hosts entry
-(`hosts - <host>`) when the allowlist is in place; without an allowlist the
-daemon leaves `/etc/hosts` alone and `sudo tunnelctl install` cleans it.
+(`hosts - <host>`) when its suffix is allowed. An entry outside the allowlist
+(added earlier by `sudo tunnelctl install`) is never touched by the daemon:
+reload lists it as `hosts stale <host>` and `sudo tunnelctl install` cleans
+it. Without an allowlist the daemon leaves `/etc/hosts` alone.
 
 ## Recipe: diagnose a tunnel that is not `Running`
 

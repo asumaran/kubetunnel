@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -27,6 +28,12 @@ type daemon struct {
 	configPath string
 	hostsFile  string
 	allowFile  string
+	// certDir, listenAddr and socket are fixed at startup: the listeners
+	// are bound once, and a cert_dir edited in the user-writable config must
+	// not steer where root writes before a restart.
+	certDir    string
+	listenAddr string
+	socket     string
 	cfg        *config.Config
 	allow      *allowlist.List
 	logger     *logging.Logger
@@ -39,7 +46,7 @@ type daemon struct {
 	// reloadMu serializes Reload: /reload and SIGHUP can arrive together.
 	reloadMu sync.Mutex
 	// issueCert and flushDNS are swapped in tests.
-	issueCert func(certDir, hostname string) (string, string, error)
+	issueCert func(certDir, ownerRef, hostname string) (*tls.Certificate, bool, error)
 	flushDNS  func()
 }
 
@@ -129,17 +136,20 @@ func main() {
 		configPath: *configPath,
 		hostsFile:  *hostsFile,
 		allowFile:  *allowFile,
+		certDir:    cfg.TLS.CertDir,
+		listenAddr: cfg.TLS.ListenAddr,
+		socket:     cfg.Control.Socket,
 		cfg:        cfg,
 		logger:     logger,
 		loader:     certs.NewLoader(),
 		shutdown:   cancel,
-		issueCert:  certs.EnsureCert,
+		issueCert:  certs.Issue,
 		flushDNS:   flushDNSCache,
 	}
 
 	// Certs: load or generate one per distinct hostname (tunnels that share a
 	// hostname via path_prefix share its certificate).
-	d.syncCerts(cfg)
+	certsRes := d.syncCerts(cfg)
 
 	// Supervisor.
 	d.sup = supervisor.New(logger, supervisor.KubectlExecer{Env: cfg.Environment})
@@ -153,7 +163,7 @@ func main() {
 	}
 
 	// Hosts file: a write failure is logged, never fatal.
-	if hr := d.syncHosts(cfg); len(hr.Skipped) > 0 {
+	if hr := d.syncHosts(cfg, certsRes); len(hr.Skipped) > 0 {
 		names := make([]string, 0, len(hr.Skipped))
 		for _, s := range hr.Skipped {
 			names = append(names, s.Hostname)

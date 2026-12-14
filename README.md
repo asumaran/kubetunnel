@@ -104,7 +104,7 @@ sequenceDiagram
 | `kubectl` keeps crashing (>10 restarts / 60s) | Tunnel enters **Failing**, pauses for 5 min, then retries. Other tunnels keep running. |
 | A request arrives while a tunnel is reconnecting | Proxy returns a friendly HTML `503 Service Unavailable` with a `Retry-After`. Browser auto-retries and it just works a second later. |
 | The daemon itself crashes | launchd relaunches it within ~10 s (throttled). On next start, it re-reads the config, re-issues certs if needed, and resumes. |
-| Config changes | `tunnelctl reload` (or `SIGHUP`) — the supervisor diffs tunnels and starts/stops/keeps each one without dropping unrelated connections. New hostnames get their cert, and, when their suffix is in the root-owned allowlist, their `/etc/hosts` entry; removed hostnames lose both. No sudo, no daemon restart. |
+| Config changes | `tunnelctl reload` (or `SIGHUP`) — the supervisor diffs tunnels and starts/stops/keeps each one without dropping unrelated connections. New hostnames get their cert and, when their suffix is in the root-owned allowlist, their `/etc/hosts` entry; removed hostnames lose their cert and, under an allowed suffix, their entry. No sudo, no daemon restart. |
 
 The guiding principle: **the daemon never dies because of a bad tunnel**. Every runner has its own goroutine with a `recover()`, every error is logged and bucketed to the offending tunnel, and the proxy keeps serving `503` for dead backends while the healthy ones remain untouched.
 

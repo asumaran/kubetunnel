@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -118,6 +119,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	// An empty file is far more likely a truncated write than a wish to
+	// close every tunnel; `tunnels: []` says the latter explicitly.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("config %s is empty (write `tunnels: []` to run with no tunnels)", expanded)
+	}
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
@@ -141,24 +147,47 @@ func Load(path string) (*Config, error) {
 }
 
 // loadTunnelsDir reads every *.yaml file in dir, in alphabetical order. A
-// missing dir adds nothing. Each file may only hold a `tunnels:` key.
+// missing dir adds nothing; any other error reading it fails the load, so an
+// unreadable dir never looks like "no tunnels". Each file must be a single
+// YAML document with a `tunnels:` key and nothing else.
 func loadTunnelsDir(dir string) ([]Tunnel, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, fmt.Errorf("list %s: %w", dir, err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", dir, err)
 	}
-	sort.Strings(matches)
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".yaml") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
 	var out []Tunnel
-	for _, f := range matches {
+	for _, name := range names {
+		f := filepath.Join(dir, name)
 		data, err := os.ReadFile(f)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", f, err)
 		}
+		var keys map[string]any
+		if err := yaml.Unmarshal(data, &keys); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", f, err)
+		}
+		if _, ok := keys["tunnels"]; !ok {
+			return nil, fmt.Errorf("parse %s: missing top-level `tunnels:` key", f)
+		}
 		var tf tunnelsFile
 		dec := yaml.NewDecoder(bytes.NewReader(data))
 		dec.KnownFields(true)
-		if err := dec.Decode(&tf); err != nil && !errors.Is(err, io.EOF) {
+		if err := dec.Decode(&tf); err != nil {
 			return nil, fmt.Errorf("parse %s: %w", f, err)
+		}
+		var extra any
+		if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("parse %s: only one YAML document is allowed", f)
 		}
 		for _, t := range tf.Tunnels {
 			t.Source = f

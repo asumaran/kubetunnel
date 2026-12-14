@@ -17,9 +17,9 @@ import (
 )
 
 // Reload re-reads the config and applies it in a fixed order: certificates
-// for new hostnames first (so the front never serves a route without its
-// cert), then tunnels and routes, then the hosts file, and last the removal
-// of certificates no route uses anymore.
+// for new hostnames first, then tunnels and routes, then the hosts file
+// (never for a hostname whose certificate failed), and last the removal of
+// certificates no route uses anymore.
 func (d *daemon) Reload() (control.ReloadResponse, error) {
 	d.reloadMu.Lock()
 	defer d.reloadMu.Unlock()
@@ -39,7 +39,7 @@ func (d *daemon) Reload() (control.ReloadResponse, error) {
 		return resp, err
 	}
 
-	resp.Hosts = d.syncHosts(cfg)
+	resp.Hosts = d.syncHosts(cfg, resp.Certs)
 	d.dropStaleCerts(cfg)
 
 	d.logger.Daemon("info", "", "reload", "config reloaded", map[string]any{
@@ -47,35 +47,40 @@ func (d *daemon) Reload() (control.ReloadResponse, error) {
 		"hosts_added":   resp.Hosts.Added,
 		"hosts_removed": resp.Hosts.Removed,
 		"certs_issued":  resp.Certs.Issued,
+		"certs_loaded":  resp.Certs.Loaded,
 	})
 	return resp, nil
 }
 
 // syncCerts issues (or loads from disk) the certificate of every config
-// hostname that has none loaded yet.
+// hostname that has none loaded yet. It always uses the cert dir the daemon
+// started with.
 func (d *daemon) syncCerts(cfg *config.Config) control.CertsResult {
-	res := control.CertsResult{Issued: []string{}, Errors: []control.CertError{}}
-	ownerRef := ""
-	if cfg.Path() != "" {
-		ownerRef = filepath.Dir(cfg.Path())
+	res := control.CertsResult{Issued: []string{}, Loaded: []string{}, Errors: []control.CertError{}}
+	if cfg.TLS.CertDir != d.certDir {
+		d.logger.Daemon("warn", "", "cert_dir_changed", "tls.cert_dir changed in the config; it applies after a daemon restart",
+			map[string]any{"in_use": d.certDir, "configured": cfg.TLS.CertDir})
 	}
-	if err := certs.EnsureDir(cfg.TLS.CertDir, ownerRef); err != nil {
+	ownerRef := filepath.Dir(d.configPath)
+	if err := certs.EnsureDir(d.certDir, ownerRef); err != nil {
 		d.logger.Daemon("error", "", "cert_dir_error", err.Error(), nil)
 	}
 	for _, hostname := range cfg.HostnameList() {
 		if d.loader.Has(hostname) {
 			continue
 		}
-		certPath, keyPath, err := d.issueCert(cfg.TLS.CertDir, hostname)
-		if err == nil {
-			err = d.loader.Set(hostname, certPath, keyPath)
-		}
+		c, issued, err := d.issueCert(d.certDir, ownerRef, hostname)
 		if err != nil {
 			d.logger.Daemon("error", hostname, "cert_error", err.Error(), nil)
 			res.Errors = append(res.Errors, control.CertError{Hostname: hostname, Error: err.Error()})
 			continue
 		}
-		res.Issued = append(res.Issued, hostname)
+		d.loader.SetCert(hostname, c)
+		if issued {
+			res.Issued = append(res.Issued, hostname)
+		} else {
+			res.Loaded = append(res.Loaded, hostname)
+		}
 	}
 	return res
 }
@@ -98,7 +103,7 @@ func (d *daemon) dropStaleCerts(cfg *config.Config) {
 // file in line with the config. Without a valid allowlist it writes nothing
 // and only reports the hostnames that are missing from the block. A write
 // failure is reported in the result and logged, never returned.
-func (d *daemon) syncHosts(cfg *config.Config) control.HostsResult {
+func (d *daemon) syncHosts(cfg *config.Config, certsRes control.CertsResult) control.HostsResult {
 	al := allowlist.Load(d.allowFile)
 	d.mu.Lock()
 	d.allow = al
@@ -118,6 +123,7 @@ func (d *daemon) syncHosts(cfg *config.Config) control.HostsResult {
 		Added:   []string{},
 		Removed: []string{},
 		Skipped: []control.SkippedHost{},
+		Stale:   []string{},
 	}
 	current, err := hostsfile.Block(d.hostsFile)
 	if err != nil {
@@ -143,14 +149,25 @@ func (d *daemon) syncHosts(cfg *config.Config) control.HostsResult {
 		return res
 	}
 
-	plan := hostsfile.Desired(cfg.HostnameList(), current, al.Allows)
+	noCert := map[string]bool{}
+	for _, e := range certsRes.Errors {
+		noCert[e.Hostname] = true
+	}
+	allowed := func(h string) bool { return al.Allows(h) && !noCert[h] }
+	plan := hostsfile.Desired(cfg.HostnameList(), current, allowed)
 	for _, h := range plan.Skipped {
-		res.Skipped = append(res.Skipped, control.SkippedHost{
+		sk := control.SkippedHost{
 			Hostname: h,
 			Reason:   fmt.Sprintf("suffix not in the allowlist %s", d.allowFile),
 			Fix:      d.fixFor(h),
-		})
+		}
+		if noCert[h] && al.Allows(h) {
+			sk.Reason = "no certificate (see certs.errors)"
+			sk.Fix = "tunnelctl cert-install && " + d.reloadCmd()
+		}
+		res.Skipped = append(res.Skipped, sk)
 	}
+	res.Stale = append(res.Stale, plan.Stale...)
 	if len(plan.Added) == 0 && len(plan.Removed) == 0 {
 		return res
 	}
@@ -174,14 +191,27 @@ func (d *daemon) syncHosts(cfg *config.Config) control.HostsResult {
 func (d *daemon) fixFor(hostname string) string {
 	suffix := allowlist.SuggestSuffix(hostname)
 	if suffix == "" {
-		return "sudo tunnelctl install"
+		if d.hostsFile != hostsfile.DefaultPath {
+			return fmt.Sprintf("add %q to the %s block by hand, or allow a suffix", hostname, d.hostsFile)
+		}
+		return "sudo tunnelctl --config " + d.configPath + " install"
 	}
 	cmd := "sudo tunnelctl allow-suffix " + suffix
 	if d.allowFile != allowlist.DefaultPath {
 		cmd += " --file " + d.allowFile
 	}
-	return cmd + " && tunnelctl reload"
+	return cmd + " && " + d.reloadCmd()
 }
+
+// reloadCmd is `tunnelctl reload` aimed at this daemon's socket.
+func (d *daemon) reloadCmd() string {
+	if d.socket == "" || d.socket == defaultSocket {
+		return "tunnelctl reload"
+	}
+	return "tunnelctl --socket " + d.socket + " reload"
+}
+
+const defaultSocket = "/var/run/kubetunnel.sock"
 
 // Info returns the daemon's effective paths and allowlist state.
 func (d *daemon) Info() control.InfoResponse {
@@ -194,10 +224,10 @@ func (d *daemon) Info() control.InfoResponse {
 		AllowFile:  d.allowFile,
 		Allowlist:  control.AllowlistInfo{Suffixes: []string{}},
 	}
+	info.ListenAddr = d.listenAddr
+	info.Socket = d.socket
 	if cfg != nil {
 		info.TunnelsDir = cfg.TunnelsDir()
-		info.ListenAddr = cfg.TLS.ListenAddr
-		info.Socket = cfg.Control.Socket
 	}
 	if al != nil {
 		info.Allowlist.Valid = al.Valid

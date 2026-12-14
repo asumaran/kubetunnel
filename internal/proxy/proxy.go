@@ -165,7 +165,7 @@ func (s *Server) director(t config.Tunnel, target *url.URL) func(*http.Request) 
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	host := toKey(stripPort(r.Host))
+	host := strings.TrimSuffix(toKey(stripPort(r.Host)), ".")
 	s.mu.RLock()
 	candidates, ok := s.backends[host]
 	s.mu.RUnlock()

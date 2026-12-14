@@ -348,3 +348,45 @@ func TestPathPrefixSlashIsCatchAll(t *testing.T) {
 		t.Fatalf("path_prefix = %q, want empty (catch-all)", cfg.Tunnels[0].PathPrefix)
 	}
 }
+
+func TestEmptyMainConfigRejected(t *testing.T) {
+	for _, body := range []string{"", "  \n\n"} {
+		p := writeTempConfig(t, body)
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), "is empty") {
+			t.Fatalf("body %q: expected empty config error, got %v", body, err)
+		}
+	}
+}
+
+func TestTunnelsDirFileShape(t *testing.T) {
+	cases := map[string]string{
+		"empty file":     "",
+		"no tunnels key": "foo: 1\n",
+		"two documents":  "tunnels: []\n---\ntunnels: []\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := writeTempConfig(t, "tunnels: []")
+			writeTunnelsD(t, p, "x.yaml", body)
+			if _, err := Load(p); err == nil {
+				t.Fatalf("accepted %q", body)
+			}
+		})
+	}
+}
+
+func TestTunnelsDirUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any dir")
+	}
+	p := writeTempConfig(t, "tunnels: []")
+	dir := filepath.Join(filepath.Dir(p), TunnelsDirName)
+	writeTunnelsD(t, p, "a.yaml", tunnelA)
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o755)
+	if _, err := Load(p); err == nil {
+		t.Fatal("an unreadable tunnels.d loaded as empty")
+	}
+}

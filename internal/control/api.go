@@ -48,6 +48,10 @@ type HostsResult struct {
 	Added   []string      `json:"added"`
 	Removed []string      `json:"removed"`
 	Skipped []SkippedHost `json:"skipped"`
+	// Stale are entries no longer in the config that the daemon leaves in
+	// place because they are outside the allowlist (`sudo tunnelctl install`
+	// removes them).
+	Stale []string `json:"stale"`
 	// Error is set when writing the hosts file failed; the rest of the
 	// reload still applied.
 	Error string `json:"error,omitempty"`
@@ -61,9 +65,12 @@ type SkippedHost struct {
 	Fix      string `json:"fix,omitempty"`
 }
 
-// CertsResult lists the certificates issued and the failures.
+// CertsResult lists the certificates this reload started serving: Issued
+// were generated with mkcert, Loaded already existed on disk. Errors are
+// hostnames left without a certificate (and out of the hosts file).
 type CertsResult struct {
 	Issued []string    `json:"issued"`
+	Loaded []string    `json:"loaded"`
 	Errors []CertError `json:"errors"`
 }
 

@@ -167,9 +167,9 @@ func TestBlockReadsManagedHostnames(t *testing.T) {
 func TestDesired(t *testing.T) {
 	allowed := func(h string) bool { return strings.HasSuffix(h, ".example.test") }
 	cases := []struct {
-		name                           string
-		config, current                []string
-		block, added, removed, skipped string
+		name                                  string
+		config, current                       []string
+		block, added, removed, skipped, stale string
 	}{
 		{
 			name:   "allowed hostname is added",
@@ -188,10 +188,10 @@ func TestDesired(t *testing.T) {
 			block:   "legacy.other.test,a.example.test", added: "a.example.test",
 		},
 		{
-			name:    "hostname gone from config is removed, even if allowed",
+			name:    "allowed hostname gone from config is removed, others are kept as stale",
 			config:  []string{"a.example.test"},
 			current: []string{"a.example.test", "gone.example.test", "gone.other.test"},
-			block:   "a.example.test", removed: "gone.example.test,gone.other.test",
+			block:   "a.example.test,gone.other.test", removed: "gone.example.test", stale: "gone.other.test",
 		},
 		{
 			name:    "no change",
@@ -217,6 +217,22 @@ func TestDesired(t *testing.T) {
 			check("added", p.Added, c.added)
 			check("removed", p.Removed, c.removed)
 			check("skipped", p.Skipped, c.skipped)
+			check("stale", p.Stale, c.stale)
 		})
+	}
+}
+
+func TestInstallRefusesPartialRead(t *testing.T) {
+	long := strings.Repeat("x", 2*1024*1024)
+	body := sampleHosts + BeginMarker + "\n127.0.0.1\told.test\n" + EndMarker + "\n# " + long + "\n127.0.0.1\tkeep.test\n"
+	p := newTempHosts(t, body)
+	if err := Install(p, []string{"new.test"}); err == nil {
+		t.Fatal("Install rewrote a file it could not read completely")
+	}
+	if read(t, p) != body {
+		t.Fatal("hosts file changed after a failed read")
+	}
+	if _, err := Block(p); err == nil {
+		t.Fatal("Block ignored a read error")
 	}
 }

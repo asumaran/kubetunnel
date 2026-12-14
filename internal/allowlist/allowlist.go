@@ -26,6 +26,10 @@ import (
 // DefaultPath is where `sudo tunnelctl allow-suffix` writes the list.
 const DefaultPath = "/etc/kubetunnel/allowed-suffixes"
 
+// maxSize bounds the allowlist file; a larger one is ignored, never read in
+// part.
+const maxSize = 1 << 20
+
 // List is the result of loading the allowlist file. A List that is not Valid
 // allows nothing, and the daemon then leaves the hosts file alone.
 type List struct {
@@ -81,9 +85,17 @@ func LoadAs(path string, euid int) *List {
 		l.Reason = fmt.Sprintf("mode %v is writable by group or others", fi.Mode().Perm())
 		return l
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if fi.Size() > maxSize {
+		l.Reason = fmt.Sprintf("larger than %d bytes", maxSize)
+		return l
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
 	if err != nil {
 		l.Reason = err.Error()
+		return l
+	}
+	if len(data) > maxSize {
+		l.Reason = fmt.Sprintf("larger than %d bytes", maxSize)
 		return l
 	}
 	l.Suffixes, l.Invalid = Parse(data)
@@ -96,6 +108,7 @@ func LoadAs(path string, euid int) *List {
 func Parse(data []byte) (suffixes, invalid []string) {
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 4096), maxSize+1)
 	for sc.Scan() {
 		line := sc.Text()
 		if i := strings.IndexByte(line, '#'); i >= 0 {
